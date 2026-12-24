@@ -19,7 +19,7 @@ import java.io.File
 object Photos {
     const val FOLDER = "Pictures/PhotoAll Film/"
     const val RAW_FOLDER = "Pictures/PhotoAll Film/RAW/"
-    private const val AUTHORITY = "org.photoall.film.files"
+    const val TIFF_FOLDER = "Pictures/PhotoAll Film/TIFF/"
 
     /** The app's own photo folder: not indexed by the system, removed with the app. */
     fun privateDir(context: Context): File =
@@ -27,7 +27,7 @@ object Photos {
 
     private fun privateRawDir(context: Context) = File(privateDir(context), "RAW").apply { mkdirs() }
 
-    private fun uriOf(context: Context, file: File): Uri = FileProvider.getUriForFile(context, AUTHORITY, file)
+    private fun uriOf(context: Context, file: File): Uri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
 
     /** Where a photo is, for its details. */
     fun location(photo: Photo) = if (photo.file != null) "仅本应用相册（不在手机相册）" else FOLDER
@@ -36,10 +36,12 @@ object Photos {
      * The film a photo was developed with, as the recipe saved with it says ("kodak
      * portra 400 · ..."), or the file name for older photos; "直出" without a film.
      */
+    private val filmNameRegex = Regex("""^FILM_\d{8}_\d{6}(?:_\d{3})?_(.+)\.(?:jpg|png)$""")
+
     fun filmOf(photo: Photo): String {
         val first = photo.description.substringBefore(" · ").trim()
         if (first.isNotEmpty()) return if (first.startsWith("无胶片")) "直出" else first
-        val fromName = Regex("""^FILM_\d{8}_\d{6}(?:_\d{3})?_(.+)\.jpg$""").find(photo.name)?.groupValues?.get(1)
+        val fromName = filmNameRegex.find(photo.name)?.groupValues?.get(1)
         return when (fromName) {
             null -> ""
             "digital" -> "直出"
@@ -48,7 +50,7 @@ object Photos {
     }
 
     /**
-     * A grid thumbnail (long side 480), decoded from the photo itself. The system's ready-made
+     * A grid thumbnail (long side 360), decoded from the photo itself. The system's ready-made
      * thumbnail is not used: for photos saved by this app it can come out dark or black
      * (made from an embedded preview, or before the file was complete), and stays that way.
      * JPEG decoding at a target size subsamples, so this is quick.
@@ -56,8 +58,10 @@ object Photos {
     fun thumbnail(context: Context, photo: Photo): android.graphics.Bitmap? {
         return runCatching {
             android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(context.contentResolver, photo.uri)) { d, info, _ ->
-                val s = minOf(1f, 480f / maxOf(info.size.width, info.size.height))
+                val s = minOf(1f, 360f / maxOf(info.size.width, info.size.height))
                 d.setTargetSize(maxOf(1, (info.size.width * s).toInt()), maxOf(1, (info.size.height * s).toInt()))
+                // in memory the CPU can read: the header's glass draws the photos under it itself
+                d.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
             }
         }.getOrNull()
     }
@@ -79,38 +83,58 @@ object Photos {
         val file: File? = null,  // set for a photo in the app's own folder
     )
 
+    @Volatile private var cachedAll: List<Photo>? = null
+    @Volatile private var cachedAtMs: Long = 0L
+
+    fun invalidateListCache() {
+        cachedAll = null
+        cachedAtMs = 0L
+    }
+
     fun list(context: Context, favoritesOnly: Boolean = false): List<Photo> {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (!favoritesOnly) {
+            val snap = cachedAll
+            if (snap != null && now - cachedAtMs < 1800L) return snap
+        }
+        val hasPlatformFavorites = android.os.Build.VERSION.SDK_INT >= 30
         val projection = arrayOf(
             MediaStore.Images.Media._ID, MediaStore.Images.Media.DISPLAY_NAME,
             MediaStore.Images.Media.WIDTH, MediaStore.Images.Media.HEIGHT, MediaStore.Images.Media.DATE_ADDED,
-            MediaStore.Images.Media.SIZE, MediaStore.Images.Media.IS_FAVORITE, MediaStore.Images.Media.DESCRIPTION,
-        )
-        var selection = "${MediaStore.Images.Media.RELATIVE_PATH} = ? AND ${MediaStore.Images.Media.MIME_TYPE} = ?"
-        if (favoritesOnly) selection += " AND ${MediaStore.Images.Media.IS_FAVORITE} = 1"
+            MediaStore.Images.Media.SIZE, MediaStore.Images.Media.DESCRIPTION,
+        ) + if (hasPlatformFavorites) arrayOf(MediaStore.Images.Media.IS_FAVORITE) else emptyArray()
+        var selection = "${MediaStore.Images.Media.RELATIVE_PATH} = ? AND ${MediaStore.Images.Media.MIME_TYPE} IN (?,?,?,?)"
+        if (favoritesOnly && hasPlatformFavorites) selection += " AND ${MediaStore.Images.Media.IS_FAVORITE} = 1"
         val photos = mutableListOf<Photo>()
         val recipes = recipes(context)
-        context.contentResolver.query(
+        if (!favoritesOnly || hasPlatformFavorites) context.contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI, projection, selection,
-            arrayOf(FOLDER, "image/jpeg"), "${MediaStore.Images.Media.DATE_ADDED} DESC",
+            arrayOf(FOLDER, "image/jpeg", "image/png", "image/heic", "image/webp"), "${MediaStore.Images.Media.DATE_ADDED} DESC",
         )?.use { c ->
             while (c.moveToNext()) {
+                val name = c.getString(1)
+                // Do not import unrelated PNG/QR files living in the same public directory.
+                if (name.endsWith(".png", true) && listOf("FILM","Paper_","Prism_","Grain","Atelier_","Photo_","EDIT","FRAME","COLLAGE").none {name.startsWith(it,true)}) continue
                 photos += Photo(
                     ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, c.getLong(0)),
-                    c.getString(1), c.getInt(2), c.getInt(3), c.getLong(4), c.getLong(5),
-                    // MediaStore drops descriptions apps write (it reads them from the file),
-                    // so the recipe saved with the photo lives in the app's own store.
-                    c.getInt(6) == 1, c.getString(7)?.takeIf { it.isNotEmpty() } ?: recipes.getString(c.getString(1), "") ?: "",
+                    name, c.getInt(2), c.getInt(3), c.getLong(4), c.getLong(5),
+                    hasPlatformFavorites && c.getInt(7) == 1, c.getString(6)?.takeIf { it.isNotEmpty() } ?: recipes.getString(name, "") ?: "",
                 )
             }
         }
         photos += listPrivate(context, favoritesOnly, recipes)
-        return photos.sortedByDescending { it.taken }
+        val sorted = photos.sortedByDescending { it.taken }
+        if (!favoritesOnly) {
+            cachedAll = sorted
+            cachedAtMs = android.os.SystemClock.uptimeMillis()
+        }
+        return sorted
     }
 
     private fun listPrivate(context: Context, favoritesOnly: Boolean,
                             recipes: android.content.SharedPreferences): List<Photo> {
         val favorites = privateFavorites(context).getStringSet("names", emptySet()) ?: emptySet()
-        val files = privateDir(context).listFiles { f -> f.isFile && f.name.endsWith(".jpg") } ?: return emptyList()
+        val files = privateDir(context).listFiles { f -> f.isFile && (f.extension.lowercase() in setOf("jpg","jpeg","png","heic","webp")) } ?: return emptyList()
         return files.filter { !favoritesOnly || it.name in favorites }.map { f ->
             val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
             android.graphics.BitmapFactory.decodeFile(f.path, bounds)
@@ -124,28 +148,71 @@ object Photos {
 
     fun saveJpeg(context: Context, bitmap: Bitmap, name: String, quality: Int, description: String = "",
                  shot: ShotInfo? = null, private: Boolean = false): Uri {
+        return saveEncoded(context, bitmap, Bitmap.CompressFormat.JPEG, name, quality, description, shot, private)
+    }
+
+    /** A PNG into the album (lossless, 8 bits; its colour space in the file). */
+    fun savePng(context: Context, bitmap: Bitmap, name: String, description: String = "", shot: ShotInfo? = null, private: Boolean = false): Uri =
+        saveEncoded(context, bitmap, Bitmap.CompressFormat.PNG, name, 100, description, shot, private)
+
+    /**
+     * A finished TIFF ([file], moved out of the cache) into a folder of its own: the phone's
+     * decoder reads no TIFF, so in the album it would be a grey square.
+     */
+    fun saveTiff(context: Context, file: File, name: String, private: Boolean = false): Uri {
+        if (private) {
+            val target = File(File(privateDir(context), "TIFF").apply { mkdirs() }, name)
+            file.copyTo(target, overwrite = true)
+            return uriOf(context, target)
+        }
+        val uri = insert(context, name, "image/tiff", TIFF_FOLDER)
+        try {
+            context.contentResolver.openOutputStream(uri).use { out ->
+                checkNotNull(out) { "无法写入 TIFF" }
+                file.inputStream().use { it.copyTo(out, 1 shl 20) }
+            }
+        } catch (e: Throwable) {
+            runCatching { context.contentResolver.delete(uri, null, null) } // no half file left behind
+            throw e
+        }
+        publish(context, uri)
+        return uri
+    }
+
+    private fun saveEncoded(context: Context, bitmap: Bitmap, format: Bitmap.CompressFormat, name: String, quality: Int,
+                            description: String, shot: ShotInfo?, private: Boolean): Uri {
         // Encode, add the shooting data (EXIF) in a cache file, then copy in one write: a
         // file changed after insertion is rescanned, which clears the description.
-        val temp = File.createTempFile("save", ".jpg", context.cacheDir)
+        val temp = File.createTempFile("save", if (format == Bitmap.CompressFormat.PNG) ".png" else ".jpg", context.cacheDir)
         try {
             temp.outputStream().use { out ->
-                check(bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)) { "保存失败" }
+                check(bitmap.compress(format, quality, out)) { "保存失败" }
             }
-            if (shot != null) runCatching {
-                android.media.ExifInterface(temp.path).apply { shot.writeTo(this, SOFTWARE) }.saveAttributes()
+            if (shot != null || description.isNotEmpty()) runCatching {
+                android.media.ExifInterface(temp.path).apply {
+                    shot?.writeTo(this, SOFTWARE)
+                    if (description.isNotEmpty()) setAttribute(android.media.ExifInterface.TAG_USER_COMMENT, description)
+                }.saveAttributes()
             }
             if (description.isNotEmpty()) recipes(context).edit().putString(name, description).apply()
             if (private) {
                 val target = File(privateDir(context), name)
                 temp.copyTo(target, overwrite = true)
+                invalidateListCache()
                 return uriOf(context, target)
             }
-            val uri = insert(context, name, "image/jpeg", FOLDER, description)
-            context.contentResolver.openOutputStream(uri).use { out ->
-                checkNotNull(out) { "保存失败" }
-                temp.inputStream().use { it.copyTo(out) }
+            val uri = insert(context, name, if (format == Bitmap.CompressFormat.PNG) "image/png" else "image/jpeg", FOLDER, description)
+            try {
+                context.contentResolver.openOutputStream(uri).use { out ->
+                    checkNotNull(out) { "保存失败" }
+                    temp.inputStream().use { it.copyTo(out) }
+                }
+            } catch (e: Throwable) {
+                runCatching { context.contentResolver.delete(uri, null, null) }
+                throw e
             }
             publish(context, uri)
+            invalidateListCache()
             return uri
         } finally {
             temp.delete()
@@ -162,14 +229,21 @@ object Photos {
         if (private) {
             val target = File(privateDir(context), name)
             input().use { i -> target.outputStream().use { i.copyTo(it) } }
+            invalidateListCache()
             return uriOf(context, target)
         }
         val uri = insert(context, name, mime, FOLDER, description)
-        context.contentResolver.openOutputStream(uri).use { out ->
-            checkNotNull(out) { "保存失败" }
-            input().use { it.copyTo(out) }
+        try {
+            context.contentResolver.openOutputStream(uri).use { out ->
+                checkNotNull(out) { "保存失败" }
+                input().use { it.copyTo(out) }
+            }
+        } catch (e: Throwable) {
+            runCatching { context.contentResolver.delete(uri, null, null) }
+            throw e
         }
         publish(context, uri)
+        invalidateListCache()
         return uri
     }
 
@@ -186,9 +260,14 @@ object Photos {
             return uriOf(context, target)
         }
         val uri = insert(context, name, "image/x-adobe-dng", RAW_FOLDER)
-        context.contentResolver.openOutputStream(uri).use { out ->
-            checkNotNull(out) { "无法写入 RAW" }
-            file.inputStream().use { it.copyTo(out) }
+        try {
+            context.contentResolver.openOutputStream(uri).use { out ->
+                checkNotNull(out) { "无法写入 RAW" }
+                file.inputStream().use { it.copyTo(out) }
+            }
+        } catch (e: Throwable) {
+            runCatching { context.contentResolver.delete(uri, null, null) }
+            throw e
         }
         publish(context, uri)
         return uri
@@ -200,6 +279,7 @@ object Photos {
      * asks the user instead.
      */
     fun setFavorite(context: Context, photos: List<Photo>, on: Boolean): PendingIntent? {
+        invalidateListCache()
         val (mine, shared) = photos.partition { it.file != null }
         if (mine.isNotEmpty()) {
             val store = privateFavorites(context)
@@ -244,11 +324,15 @@ object Photos {
      * system recycle bin, where the system gallery can restore them for 30 days.
      */
     fun trash(context: Context, photos: List<Photo>): PendingIntent? {
+        invalidateListCache()
         // The app's own photos (and their RAW) are deleted outright: no system bin knows them.
         val (mine, shared) = photos.partition { it.file != null }
         for (photo in mine) {
             photo.file?.delete()
-            Regex("^FILM_\\d{8}_\\d{6}_\\d{3}").find(photo.name)?.value?.let { File(privateRawDir(context), "$it.dng").delete() }
+            // Never delete the original RAW when the user only trashes a framed copy (*_frame.jpg).
+            if (!photo.name.endsWith("_frame.jpg", ignoreCase = true)) {
+                Regex("^FILM_\\d{8}_\\d{6}_\\d{3}").find(photo.name)?.value?.let { File(privateRawDir(context), "$it.dng").delete() }
+            }
         }
         if (shared.isEmpty()) return null
         return update(context, shared.map { it.uri } + rawOriginals(context, shared), MediaStore.Images.Media.IS_TRASHED, true) {
@@ -257,7 +341,8 @@ object Photos {
     }
 
     private fun rawOriginals(context: Context, photos: List<Photo>): List<Uri> {
-        val names = photos.mapNotNull { Regex("^FILM_\\d{8}_\\d{6}_\\d{3}").find(it.name)?.value?.plus(".dng") }
+        val names = photos.filterNot { it.name.endsWith("_frame.jpg", ignoreCase = true) }
+            .mapNotNull { Regex("^FILM_\\d{8}_\\d{6}_\\d{3}").find(it.name)?.value?.plus(".dng") }
         if (names.isEmpty()) return emptyList()
         val uris = mutableListOf<Uri>()
         context.contentResolver.query(

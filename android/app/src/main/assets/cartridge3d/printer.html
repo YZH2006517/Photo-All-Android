@@ -1,0 +1,895 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Thermal Receipt Printer 3D</title>
+<style>
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+  }
+</style>
+</head>
+<body>
+<script src="three.min.js"></script>
+<script src="printermodel.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  const q = new URLSearchParams(location.search);
+  const DEMO = q.get('demo') || '';
+  const DEBUG_YAW = parseFloat(q.get('yaw') || 'NaN');
+  const DEBUG_BG = q.get('bg') || '';
+  if (DEBUG_BG) document.body.style.background = DEBUG_BG;
+
+  function vw() { return window.innerWidth || document.documentElement.clientWidth || 360; }
+  function vh() { return window.innerHeight || document.documentElement.clientHeight || 420; }
+
+  let renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: true,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: !!DEMO,
+    });
+  } catch (err) {
+    if (window.AndroidPrinter) window.AndroidPrinter.onWebGlError(String(err));
+    return;
+  }
+
+  renderer.setClearColor(0x000000, 0);
+  // Cap DPR at 2.0 to slash WebGL fill-rate & VRAM ~3.5x on 3.75x QHD+ panels while staying crisp
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
+  renderer.setSize(vw(), vh());
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.02;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.localClippingEnabled = true;
+  document.body.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(25, vw() / vh(), 5, 1600);
+
+  // ------------------------------------------------------------------ Studio PBR Environment (neutral daylight balanced!)
+  function buildStudioEnvironment() {
+    const room = new THREE.Scene();
+    const box = new THREE.Mesh(
+      new THREE.BoxGeometry(16, 12, 16),
+      new THREE.MeshBasicMaterial({ color: 0x222326, side: THREE.BackSide })
+    );
+    room.add(box);
+
+    function softbox(w, h, x, y, z, ry, rx, intensity, color) {
+      const m = new THREE.Mesh(
+        new THREE.PlaneGeometry(w, h),
+        new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(intensity) })
+      );
+      m.position.set(x, y, z);
+      m.rotation.set(rx || 0, ry || 0, 0);
+      room.add(m);
+    }
+
+    // Key neutral daylight softbox (upper left front) — crisp highlights on chassis bevels & steel tear blade
+    softbox(6.5, 3.2, -4.2, 3.4, 4.2, Math.PI * 0.72, -0.35, 5.2, 0xfafcff);
+    // Cool rim strip on right (lights the knurled aluminum feed wheel!)
+    softbox(3.4, 6.2, 7.6, 1.2, 0.8, -Math.PI / 2, 0, 2.8, 0xe4efff);
+    // Overhead diffused studio ceiling
+    softbox(11, 4.5, 0, 5.8, 0.6, 0, Math.PI / 2, 2.0, 0xffffff);
+    // Subtle neutral front fill bounce (keeps front fascia engraving readable)
+    softbox(6.0, 2.2, 0, -0.5, 7.6, Math.PI, 0, 1.15, 0xf4f4f6);
+
+    const pm = new THREE.PMREMGenerator(renderer);
+    const env = pm.fromScene(room, 0.03).texture;
+    pm.dispose();
+    return env;
+  }
+  scene.environment = buildStudioEnvironment();
+
+  // Neutral studio key light casting real soft shadows onto desk & chassis
+  const keyLight = new THREE.DirectionalLight(0xffffff, 2.05);
+  keyLight.position.set(-75, 165, 130);
+  keyLight.castShadow = true;
+  keyLight.shadow.mapSize.set(512, 512);
+  keyLight.shadow.camera.left = -110;
+  keyLight.shadow.camera.right = 110;
+  keyLight.shadow.camera.top = 180;
+  keyLight.shadow.camera.bottom = -40;
+  keyLight.shadow.camera.near = 30;
+  keyLight.shadow.camera.far = 480;
+  keyLight.shadow.radius = 5;
+  keyLight.shadow.bias = -0.0005;
+  scene.add(keyLight);
+
+  // Gentle neutral fill from front-right so thermal white paper stays pure & crisp
+  const fillLight = new THREE.DirectionalLight(0xf8f9fc, 0.96);
+  fillLight.position.set(90, 95, 165);
+  scene.add(fillLight);
+
+  scene.add(new THREE.HemisphereLight(0xfafbfc, 0x2c2d30, 0.56));
+
+  // ------------------------------------------------------------------ Printer 3D Model + Grounded Shadow
+  const printer = window.ThermalPrinterModel(THREE, renderer);
+  scene.add(printer.group);
+
+  const ground = new THREE.Mesh(
+    new THREE.PlaneGeometry(500, 500),
+    new THREE.ShadowMaterial({ opacity: 0.34 })
+  );
+  ground.rotation.x = -Math.PI / 2;
+  ground.position.y = 0;
+  ground.receiveShadow = true;
+  scene.add(ground);
+
+  // Soft ambient occlusion contact shadow tightly hugging printer base
+  const contactCanvas = document.createElement('canvas');
+  contactCanvas.width = 256;
+  contactCanvas.height = 256;
+  const cg = contactCanvas.getContext('2d');
+  const gr = cg.createRadialGradient(128, 128, 18, 128, 128, 122);
+  gr.addColorStop(0, 'rgba(0,0,0,0.68)');
+  gr.addColorStop(0.55, 'rgba(0,0,0,0.34)');
+  gr.addColorStop(1, 'rgba(0,0,0,0)');
+  cg.fillStyle = gr;
+  cg.fillRect(0, 0, 256, 256);
+  const contactShadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(168, 122),
+    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(contactCanvas), transparent: true, depthWrite: false })
+  );
+  contactShadow.rotation.x = -Math.PI / 2;
+  contactShadow.position.set(2, 0.08, 2);
+  scene.add(contactShadow);
+
+  // ------------------------------------------------------------------ Framing & Orbit State
+  const BASE_YAW = Number.isFinite(DEBUG_YAW) ? DEBUG_YAW : -0.15; // crisp 3/4-lite view: keeps text razor-sharp & right knurled wheel visible!
+  let yaw = BASE_YAW;
+  let targetYaw = BASE_YAW;
+  let paperHeightMm = 112;
+
+  function fitCamera() {
+    const w = vw();
+    const h = vh();
+    const aspect = w / Math.max(1, h);
+    camera.aspect = aspect;
+    camera.updateProjectionMatrix();
+
+    // Closer hero framing so thermal dot-matrix text & QR occupy maximum physical pixels while keeping full 3D chassis in view!
+    const topY = 48 + paperHeightMm + 11;
+    const midY = topY * 0.49;
+    const spanH = topY + 20;
+    const spanW = 168;
+
+    const halfFovRad = THREE.MathUtils.degToRad(camera.fov * 0.5);
+    const distV = (spanH * 0.5) / Math.tan(halfFovRad);
+    const distH = (spanW * 0.5) / (Math.tan(halfFovRad) * aspect);
+    const dist = Math.max(distV, distH) * 1.03;
+
+    // Slight elevated front angle (~12°) reveals sloped deck, recessed chute, sawtooth blade & keeps paper crisp
+    const elev = 0.21;
+    camera.position.set(4, midY + dist * Math.sin(elev), dist * Math.cos(elev));
+    camera.lookAt(4, midY - 3, 4);
+  }
+  fitCamera();
+
+  // ------------------------------------------------------------------ Animation & Interaction State
+  let state = 'IDLE'; // IDLE | PRINTING | READY | TORN
+  let feedProgress = 0;
+  let wheelRad = 0;
+  let startWheelRad = 0;
+  let jitterX = 0;
+  let jitterY = 0;
+  let ledPulse = 0;
+
+  let printStartMs = 0;
+  let printDurMs = 1160;
+  let lastStepTick = -1;
+
+  // Touch drag state (tear paper OR inspect printer chassis)
+  let touchMode = 'NONE'; // NONE | TEAR | ORBIT
+  let downX = 0, downY = 0;
+  let dragX = 0, dragY = 0; // mm
+  let ripProgress = 0;
+  let ripFromLeft = true;
+  let lastRipBucket = 0;
+
+  let settleActive = false, settleStartMs = 0;
+  let settleFromX = 0, settleFromY = 0, settleFromRip = 0;
+
+  let detachActive = false, detachStartMs = 0, detachDurMs = 520;
+  let fadeOnTear = true;
+  let tornX = 0, tornY = 0, tornRot = 0, tornZLift = 0, paperOpacity = 1.0;
+  let dStartX = 0, dStartY = 0, dStartRot = 0;
+  let dEndX = 0, dEndY = 0, dEndRot = 0;
+  let tornNotified = false;
+
+  // ------------------------------------------------------------------ Genuine Dot-Matrix Thermal Rasterizer
+  // 5x7 crisp dot-matrix pixel font for uppercase ASCII, digits & punctuation
+  const FONT_5X7 = {
+    ' ': ['00000','00000','00000','00000','00000','00000','00000'],
+    '*': ['00100','10101','01110','11111','01110','10101','00100'],
+    '-': ['00000','00000','00000','11111','00000','00000','00000'],
+    '.': ['00000','00000','00000','00000','00000','01100','01100'],
+    ':': ['00000','01100','01100','00000','01100','01100','00000'],
+    '/': ['00001','00010','00100','00100','01000','10000','00000'],
+    '#': ['01010','11111','01010','01010','11111','01010','00000'],
+    '+': ['00000','00100','00100','11111','00100','00100','00000'],
+    '^': ['00100','01010','10001','00000','00000','00000','00000'],
+    '(': ['00010','00100','01000','01000','01000','00100','00010'],
+    ')': ['01000','00100','00010','00010','00010','00100','01000'],
+    '0': ['01110','10001','10011','10101','11001','10001','01110'],
+    '1': ['00100','01100','00100','00100','00100','00100','01110'],
+    '2': ['01110','10001','00001','00110','01000','10000','11111'],
+    '3': ['11110','00001','00001','01110','00001','00001','11110'],
+    '4': ['00010','00110','01010','10010','11111','00010','00010'],
+    '5': ['11111','10000','11110','00001','00001','10001','01110'],
+    '6': ['01110','10000','11110','10001','10001','10001','01110'],
+    '7': ['11111','00001','00010','00100','01000','01000','01000'],
+    '8': ['01110','10001','10001','01110','10001','10001','01110'],
+    '9': ['01110','10001','10001','01111','00001','00010','01100'],
+    'A': ['01110','10001','10001','11111','10001','10001','10001'],
+    'B': ['11110','10001','10001','11110','10001','10001','11110'],
+    'C': ['01110','10001','10000','10000','10000','10001','01110'],
+    'D': ['11100','10010','10001','10001','10001','10010','11100'],
+    'E': ['11111','10000','10000','11110','10000','10000','11111'],
+    'F': ['11111','10000','10000','11110','10000','10000','10000'],
+    'G': ['01110','10001','10000','10111','10001','10001','01110'],
+    'H': ['10001','10001','10001','11111','10001','10001','10001'],
+    'I': ['01110','00100','00100','00100','00100','00100','01110'],
+    'J': ['00111','00010','00010','00010','10010','10010','01100'],
+    'K': ['10001','10010','10100','11000','10100','10010','10001'],
+    'L': ['10000','10000','10000','10000','10000','10000','11111'],
+    'M': ['10001','11011','10101','10101','10001','10001','10001'],
+    'N': ['10001','11001','10101','10011','10001','10001','10001'],
+    'O': ['01110','10001','10001','10001','10001','10001','01110'],
+    'P': ['11110','10001','10001','11110','10000','10000','10000'],
+    'Q': ['01110','10001','10001','10001','10101','10010','01101'],
+    'R': ['11110','10001','10001','11110','10100','10010','10001'],
+    'S': ['01111','10000','10000','01110','00001','00001','11110'],
+    'T': ['11111','00100','00100','00100','00100','00100','00100'],
+    'U': ['10001','10001','10001','10001','10001','10001','01110'],
+    'V': ['10001','10001','10001','10001','10001','01010','00100'],
+    'W': ['10001','10001','10001','10101','10101','11011','10001'],
+    'X': ['10001','10001','01010','00100','01010','10001','10001'],
+    'Y': ['10001','10001','01010','00100','00100','00100','00100'],
+    'Z': ['11111','00001','00010','00100','01000','10000','11111'],
+  };
+
+  function drawBitmap5x7(g, text, x, y, scale, align, color) {
+    const str = String(text || '').toUpperCase();
+    const charStep = 6 * scale;
+    const totalW = str.length * charStep - scale;
+    let ox = x;
+    if (align === 'center') ox = Math.round(x - totalW * 0.5);
+    else if (align === 'right') ox = Math.round(x - totalW);
+    g.fillStyle = color;
+    for (let c = 0; c < str.length; c++) {
+      const glyph = FONT_5X7[str[c]] || FONT_5X7[' '];
+      for (let r = 0; r < 7; r++) {
+        const row = glyph[r];
+        for (let k = 0; k < 5; k++) {
+          if (row[k] === '1') {
+            g.fillRect(ox + c * charStep + k * scale, y + r * scale, scale, scale);
+          }
+        }
+      }
+    }
+  }
+
+  function seededRand(seed) {
+    let s = seed >>> 0;
+    return function () {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+  }
+
+  /**
+   * Renders a razor-sharp 58mm vertical thermal receipt (300 x 480 thermal dots -> 900 x 1440 3x dot-matrix,
+   * exact 1:1.60 aspect ratio, zero mipmap blur!). Pure neutral matte thermal paper (#f8f9f7) + deep ink (#101216).
+   */
+  function makeDotMatrixReceiptTexture(t) {
+    const DW = 300;
+    const DH = 480; // 1 : 1.60 classic tall vertical thermal receipt!
+
+    // Step 1: Draw ink layer on an exact 300x480 thermal-head raster canvas
+    const inkCanvas = document.createElement('canvas');
+    inkCanvas.width = DW;
+    inkCanvas.height = DH;
+    const g = inkCanvas.getContext('2d');
+    g.clearRect(0, 0, DW, DH);
+    g.imageSmoothingEnabled = false;
+
+    const L = 16;
+    const R = DW - 16;
+    const MID = DW / 2;
+
+    function dotRule(y) {
+      g.fillStyle = '#555b65';
+      for (let x = L; x < R - 2; x += 6) {
+        g.fillRect(x, y, 2, 1);
+      }
+    }
+
+    function doubleRule(y) {
+      g.fillStyle = '#121418';
+      for (let x = L; x < R - 1; x += 2) {
+        g.fillRect(x, y, 1, 1);
+        g.fillRect(x, y + 3, 1, 1);
+      }
+    }
+
+    // Header (pure 5x7 dot-matrix!)
+    drawBitmap5x7(g, '* PHOTO ALL LAB *', MID, 28, 2, 'center', '#101216');
+    drawBitmap5x7(g, 'DARKROOM BLIND BOX', MID, 49, 1, 'center', '#4c525c');
+    const orderStr = 'NO.' + String(t.orderNo || 1).padStart(3, '0');
+    const timeStr = String(t.timestamp || '12:00');
+    drawBitmap5x7(g, orderStr, L, 68, 1, 'left', '#333840');
+    drawBitmap5x7(g, 'TIME ' + timeStr, R, 68, 1, 'right', '#333840');
+    doubleRule(84);
+
+    // Crisp thermal Chinese/mixed text quantized onto dot grid
+    function drawThermalText(text, x, y, pxSize, bold, align, color, maxW) {
+      g.save();
+      g.fillStyle = color;
+      g.font = (bold ? '700 ' : '500 ') + pxSize + 'px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", monospace';
+      g.textAlign = align;
+      g.textBaseline = 'alphabetic';
+      let str = String(text || '');
+      if (maxW && g.measureText(str).width > maxW) {
+        while (str.length > 2 && g.measureText(str + '..').width > maxW) str = str.slice(0, -1);
+        str += '..';
+      }
+      g.fillText(str, Math.round(x), Math.round(y));
+      g.restore();
+    }
+
+    let cy = 118;
+    function drawSpecRow(num, label, value, subline, accent) {
+      drawBitmap5x7(g, num, L, cy - 12, 1, 'left', '#5c626c');
+      drawThermalText(label, L + 18, cy - 2, 15, true, 'left', '#444a54', 64);
+      drawThermalText(value, R, cy, 19, true, 'right', accent || '#101216', R - L - 76);
+      if (subline) {
+        cy += 18;
+        drawBitmap5x7(g, subline, R, cy - 7, 1, 'right', '#4d535d');
+      }
+      cy += 37;
+    }
+
+    drawSpecRow('01', '胶卷', t.filmName || 'Portra 400', t.filmMeta || 'ISO 400 / C-41', '#101216');
+    dotRule(cy - 22);
+    drawSpecRow('02', '相纸', t.paperName || 'Portra Endura', null, '#101216');
+    dotRule(cy - 22);
+    drawSpecRow('03', '画幅', t.formatName || '135 · 36mm', null, '#101216');
+    dotRule(cy - 22);
+    drawSpecRow('04', '工艺', t.opticName || '标准冲洗', null, '#b82e1c');
+
+    doubleRule(cy - 12);
+    cy += 5;
+
+    // Color swatch strip (subtle film palette fingerprint)
+    const pal = Array.isArray(t.palette) ? t.palette : [];
+    if (pal.length > 0) {
+      drawBitmap5x7(g, 'TONE', L, cy + 3, 1, 'left', '#5c626c');
+      const swL = L + 40;
+      const segW = (R - swL) / pal.length;
+      for (let i = 0; i < pal.length; i++) {
+        g.fillStyle = pal[i];
+        g.fillRect(Math.round(swL + i * segW + 2), cy, Math.max(6, Math.floor(segW - 4)), 11);
+      }
+      cy += 24;
+    }
+
+    // Crisp 1-dot thermal barcode
+    const rng = seededRand((t.orderNo || 1) * 997 + (t.filmName || '').length * 31);
+    const barTop = cy + 4;
+    const barBot = Math.min(DH - 78, barTop + 38);
+    let bx = 32;
+    g.fillStyle = '#101216';
+    while (bx < DW - 34) {
+      const bw = 1 + Math.floor(rng() * 3);
+      const gap = 1 + Math.floor(rng() * 2);
+      g.fillRect(bx, barTop, Math.min(DW - 32 - bx, bw), barBot - barTop);
+      bx += bw + gap;
+    }
+    drawBitmap5x7(g, 'PA-' + String(t.orderNo || 1).padStart(3, '0') + '-35MM-LAB', MID, barBot + 9, 1, 'center', '#484e58');
+
+    // Bottom perforation hint — placed CLEARLY ABOVE the 3D steel sawtooth tear blade
+    dotRule(DH - 50);
+    drawThermalText('^ 上拉或斜撕装机开拍 ^', MID, DH - 31, 13, true, 'center', '#a8301c', R - L);
+
+    // Step 2: Crisp 3x thermal-head dot-matrix expansion (900x1440!) onto pure matte thermal white paper
+    const srcImg = g.getImageData(0, 0, DW, DH).data;
+    const S = 3;
+    const OW = DW * S;
+    const OH = DH * S;
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = OW;
+    outCanvas.height = OH;
+    const og = outCanvas.getContext('2d');
+
+    og.fillStyle = '#f8f9f7';
+    og.fillRect(0, 0, OW, OH);
+
+    const outImg = og.getImageData(0, 0, OW, OH);
+    const od = outImg.data;
+    for (let py = 0; py < DH; py++) {
+      for (let px = 0; px < DW; px++) {
+        const si = (py * DW + px) * 4;
+        const a = srcImg[si + 3];
+        if (a < 88) continue; // crisp binary thermal dot threshold!
+
+        const r = srcImg[si], grn = srcImg[si + 1], b = srcImg[si + 2];
+        const isColorSwatch = Math.max(r, grn, b) - Math.min(r, grn, b) > 36 && py > 315 && py < 385;
+
+        for (let sy = 0; sy < S; sy++) {
+          for (let sx = 0; sx < S; sx++) {
+            const ox = px * S + sx;
+            const oy = py * S + sy;
+            const oi = (oy * OW + ox) * 4;
+            // Crisp pin-dot pitch on 3x3 thermal cell (solid 2x2 core + crisp edge = zero muddiness, unmistakable dot-matrix!)
+            const strength = isColorSwatch ? 0.98 : ((sx === 2 && sy === 2) ? 0.70 : 0.96);
+            od[oi] = Math.round(od[oi] * (1 - strength) + r * strength);
+            od[oi + 1] = Math.round(od[oi + 1] * (1 - strength) + grn * strength);
+            od[oi + 2] = Math.round(od[oi + 2] * (1 - strength) + b * strength);
+          }
+        }
+      }
+    }
+    og.putImageData(outImg, 0, 0);
+
+    const tex = new THREE.CanvasTexture(outCanvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    // Disable mipmaps so angled 3D paper NEVER triggers GPU mipmap downsampling blur!
+    tex.generateMipmaps = false;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = Math.min(16, renderer.capabilities.getMaxAnisotropy());
+    return { tex, aspect: DW / DH };
+  }
+
+  /**
+   * Wraps an unmodified QR Share Card image onto crisp 1080px-wide thermal paper matching the card's EXACT
+   * natural aspect ratio and paper edge tone (zero color shift, zero aspect distortion, zero mipmap blur!).
+   */
+  function makeShareCardTexture(img, tearPrompt) {
+    const iw = img.naturalWidth || img.width || 600;
+    const ih = img.naturalHeight || img.height || 800;
+
+    // Sample the card's own background color so serrated paper margins blend 100% seamlessly
+    const probe = document.createElement('canvas');
+    probe.width = 4; probe.height = 4;
+    const pg = probe.getContext('2d');
+    pg.drawImage(img, 0, ih - 24, 4, 4, 0, 0, 4, 4);
+    const pData = pg.getImageData(0, 0, 1, 1).data;
+    const isLightBg = (pData[0] + pData[1] + pData[2]) > 600;
+    const paperHex = isLightBg
+      ? ('rgb(' + pData[0] + ',' + pData[1] + ',' + pData[2] + ')')
+      : '#f8f9f7';
+
+    // Crisp 1080px wide high-res canvas preserving EXACT card aspect ratio + clean blade clearance at bottom!
+    const CW = 1080;
+    const padX = 32;
+    const topZig = 44;
+    const botHint = 136; // leaves clean clearance below the hint text so steel sawtooth teeth never cover it!
+    const drawW = CW - padX * 2;
+    const drawH = Math.round(drawW * (ih / iw));
+    const CH = topZig + drawH + botHint;
+
+    const c = document.createElement('canvas');
+    c.width = CW;
+    c.height = CH;
+    const g = c.getContext('2d');
+    g.fillStyle = paperHex;
+    g.fillRect(0, 0, CW, CH);
+
+    // Draw unmodified share card cleanly at exact 1:1 native aspect ratio!
+    g.imageSmoothingEnabled = true;
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(img, padX, topZig, drawW, drawH);
+
+    // Subtle dotted perforation line + clean tear prompt CLEARLY ABOVE the sawtooth blade
+    g.fillStyle = 'rgba(24,26,30,0.22)';
+    for (let x = padX; x < CW - padX; x += 20) {
+      g.fillRect(x, CH - 116, 10, 3);
+    }
+    g.fillStyle = '#a8301c';
+    g.font = '700 30px "Noto Sans CJK SC", "PingFang SC", monospace';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(tearPrompt || '↑ 向上拉撕下分享 ↑', CW / 2, CH - 80);
+
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.generateMipmaps = false;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = Math.min(16, renderer.capabilities.getMaxAnisotropy());
+    return { tex, aspect: CW / CH };
+  }
+
+  // ------------------------------------------------------------------ Feed & Tear Control
+  function beginFeed(wMm, hMm, animate) {
+    paperHeightMm = hMm;
+    printer.setPaperDimensions(wMm, hMm);
+    fitCamera();
+
+    dragX = 0; dragY = 0;
+    ripProgress = 0; lastRipBucket = 0;
+    settleActive = false; detachActive = false;
+    tornX = 0; tornY = 0; tornRot = 0; tornZLift = 0; paperOpacity = 1.0; tornNotified = false;
+    lastStepTick = -1;
+
+    if (!animate) {
+      state = 'READY';
+      feedProgress = 1;
+      jitterX = 0; jitterY = 0;
+      wake();
+      return;
+    }
+
+    state = 'PRINTING';
+    feedProgress = 0;
+    startWheelRad = wheelRad;
+    printStartMs = performance.now();
+    wake();
+  }
+
+  function startDetach(fromLeft, initDx, initDy) {
+    if (state === 'TORN') return;
+    state = 'TORN';
+    ripProgress = 1;
+    touchMode = 'NONE';
+    settleActive = false;
+    detachActive = true;
+    detachStartMs = performance.now();
+    detachDurMs = fadeOnTear ? 540 : 420;
+    tornNotified = false;
+    dStartX = initDx;
+    dStartY = initDy;
+    dStartRot = Math.max(-0.18, Math.min(0.18, -initDx * 0.0068));
+    if (fadeOnTear) {
+      // Blind-box ticket: crisp upward fly-off arc + subtle tilt + graceful fade-out into camera launch!
+      dEndX = fromLeft ? (initDx + 14) : (initDx - 14);
+      dEndY = Math.max(initDy + 68, 76);
+      dEndRot = fromLeft ? -0.14 : 0.14;
+    } else {
+      // QR share card: elevated detached showcase lift so QR stays cleanly visible if user returns!
+      dEndX = fromLeft ? (initDx + 6) : (initDx - 6);
+      dEndY = Math.max(initDy + 18, 22);
+      dEndRot = fromLeft ? -0.045 : 0.045;
+    }
+    if (window.AndroidPrinter) window.AndroidPrinter.onHapticConfirm();
+    wake();
+  }
+
+  // Public JS API called from Kotlin ThermalReceiptPrinterView
+  window.printTicket = function (jsonStr, animate) {
+    fadeOnTear = true;
+    const t = typeof jsonStr === 'string' ? JSON.parse(jsonStr) : jsonStr;
+    const { tex, aspect } = makeDotMatrixReceiptTexture(t);
+    printer.setPaperTexture(tex);
+    const pw = 72;
+    const ph = pw / aspect; // 72 x 115 mm exact vertical thermal receipt!
+    beginFeed(pw, ph, animate !== false);
+  };
+
+  window.printShareCardData = function (dataUrl, tearPrompt, animate) {
+    fadeOnTear = false;
+    const img = new Image();
+    img.onload = function () {
+      const { tex, aspect } = makeShareCardTexture(img, tearPrompt);
+      printer.setPaperTexture(tex);
+      // Keep paper width around 73mm inside the 80mm chute, clamp height comfortably within [82, 115] mm
+      let pw = 73;
+      let ph = pw / aspect;
+      if (ph > 115) {
+        ph = 115;
+        pw = Math.max(58, ph * aspect);
+      }
+      beginFeed(pw, ph, animate !== false);
+    };
+    img.src = dataUrl;
+  };
+
+  window.triggerTearOff = function () {
+    if (state !== 'READY') return;
+    startDetach(true, 10, 14);
+  };
+
+  // ------------------------------------------------------------------ Touch Handling (Paper Tear vs 3D Chassis Inspect)
+  const el = renderer.domElement;
+  function getPoint(e) {
+    if (e.touches && e.touches.length > 0) return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+    return { x: e.clientX, y: e.clientY };
+  }
+
+  function onPointerDown(e) {
+    const pt = getPoint(e);
+    downX = pt.x;
+    downY = pt.y;
+    const relY = pt.y / Math.max(1, el.clientHeight);
+    // Upper ~70% of view = emerging receipt paper; lower ~30% = 3D printer chassis!
+    if (state === 'READY' && relY < 0.72) {
+      touchMode = 'TEAR';
+      settleActive = false;
+      dragX = 0; dragY = 0; lastRipBucket = 0;
+      if (window.AndroidPrinter) window.AndroidPrinter.onHapticTick();
+    } else {
+      touchMode = 'ORBIT';
+    }
+    wake();
+  }
+
+  function onPointerMove(e) {
+    if (touchMode === 'NONE') return;
+    const pt = getPoint(e);
+    const dxPx = pt.x - downX;
+    const dyPx = pt.y - downY;
+
+    if (touchMode === 'ORBIT') {
+      const norm = dxPx / Math.max(120, el.clientWidth);
+      targetYaw = Math.max(-0.68, Math.min(0.68, BASE_YAW + norm * 1.45));
+      wake();
+      return;
+    }
+
+    if (touchMode === 'TEAR' && state === 'READY') {
+      const mmPerPx = 155 / Math.max(260, el.clientHeight);
+      const rawPullUp = Math.max(-4, -dyPx * mmPerPx);
+      const rawDxMm = dxPx * mmPerPx;
+      dragX = rawDxMm * 0.56;
+      dragY = rawPullUp > 0 ? rawPullUp * 0.62 : rawPullUp * 0.14;
+      ripFromLeft = rawDxMm >= -2.5;
+
+      const tearThresholdMm = 34;
+      const pullMetric = Math.hypot(rawDxMm * 0.72, Math.max(0, rawPullUp));
+      ripProgress = Math.max(0, Math.min(1, pullMetric / tearThresholdMm));
+
+      const bucket = ripProgress >= 0.78 ? 3 : (ripProgress >= 0.46 ? 2 : (ripProgress >= 0.18 ? 1 : 0));
+      if (bucket > lastRipBucket) {
+        lastRipBucket = bucket;
+        if (window.AndroidPrinter) window.AndroidPrinter.onHapticTick();
+      }
+      if (ripProgress >= 1) {
+        startDetach(ripFromLeft, dragX, dragY);
+        return;
+      }
+      wake();
+    }
+  }
+
+  function onPointerUp() {
+    if (touchMode === 'ORBIT') {
+      targetYaw = BASE_YAW;
+      touchMode = 'NONE';
+      wake();
+      return;
+    }
+    if (touchMode === 'TEAR') {
+      touchMode = 'NONE';
+      if (state === 'READY') {
+        if (ripProgress >= 0.68) {
+          startDetach(ripFromLeft, dragX, dragY);
+        } else {
+          settleActive = true;
+          settleStartMs = performance.now();
+          settleFromX = dragX;
+          settleFromY = dragY;
+          settleFromRip = ripProgress;
+          wake();
+        }
+      }
+    }
+  }
+
+  el.addEventListener('touchstart', onPointerDown, { passive: true });
+  el.addEventListener('touchmove', onPointerMove, { passive: true });
+  el.addEventListener('touchend', onPointerUp, { passive: true });
+  el.addEventListener('touchcancel', onPointerUp, { passive: true });
+  el.addEventListener('mousedown', onPointerDown);
+  window.addEventListener('mousemove', onPointerMove);
+  window.addEventListener('mouseup', onPointerUp);
+
+  // ------------------------------------------------------------------ Render Loop (draws only when active!)
+  let awake = false;
+  function wake() {
+    if (!awake) {
+      awake = true;
+      requestAnimationFrame(frame);
+    }
+  }
+
+  function frame(now) {
+    let keepRunning = false;
+
+    // 1. Stepper thermal print feed (14 crisp mechanical bursts)
+    if (state === 'PRINTING') {
+      const raw = Math.max(0, Math.min(1, (now - printStartMs) / printDurMs));
+      const totalSteps = 14;
+      const scaled = raw * totalSteps;
+      const stepIdx = Math.min(totalSteps - 1, Math.floor(scaled));
+      const frac = scaled - stepIdx;
+      const easedStep = 1 - Math.pow(1 - frac, 3);
+      feedProgress = Math.max(0, Math.min(1, (stepIdx + easedStep) / totalSteps));
+      wheelRad = startWheelRad + feedProgress * 8.4;
+      ledPulse = Math.sin(raw * 26) * 0.5 + 0.5;
+
+      const kick = frac < 0.48 ? 1 : 0.1;
+      jitterX = (stepIdx % 2 === 0 ? 1 : -1) * 0.24 * kick;
+      jitterY = -0.22 * kick;
+
+      if (stepIdx !== lastStepTick) {
+        lastStepTick = stepIdx;
+        if (stepIdx % 2 === 0 && window.AndroidPrinter) window.AndroidPrinter.onHapticTick();
+      }
+      if (raw >= 1) {
+        state = 'READY';
+        feedProgress = 1;
+        jitterX = 0; jitterY = 0;
+        if (window.AndroidPrinter) {
+          window.AndroidPrinter.onHapticTick();
+          if (window.AndroidPrinter.onPrinted) window.AndroidPrinter.onPrinted();
+        }
+      } else {
+        keepRunning = true;
+      }
+    }
+
+    // 2. Elastic spring-back if tear released early
+    if (settleActive) {
+      const t = Math.min(1, (now - settleStartMs) / 260);
+      const ease = 1 - Math.pow(1 - t, 3);
+      const inv = 1 - ease;
+      dragX = settleFromX * inv;
+      dragY = settleFromY * inv;
+      ripProgress = settleFromRip * inv;
+      if (t >= 1) {
+        settleActive = false;
+        dragX = 0; dragY = 0; ripProgress = 0;
+      } else {
+        keepRunning = true;
+      }
+    }
+
+    // 3. Tear-off physical fly-up + chassis recoil + graceful fade-out
+    if (detachActive) {
+      const t = Math.min(1, (now - detachStartMs) / detachDurMs);
+      const ease = 1 - Math.pow(1 - t, 3);
+      tornX = dStartX + (dEndX - dStartX) * ease;
+      tornY = dStartY + (dEndY - dStartY) * ease;
+      tornRot = dStartRot + (dEndRot - dStartRot) * ease;
+      tornZLift = (fadeOnTear ? 18 : 6) * Math.sin(Math.min(1, t * 1.2) * Math.PI * 0.5);
+      // Subtle chassis downward recoil right at snap-off, then settles back
+      const recoil = Math.sin(Math.min(1, t * 3.5) * Math.PI) * (1 - t);
+      jitterY = -1.6 * recoil;
+      jitterX = 0;
+      if (fadeOnTear) {
+        paperOpacity = t < 0.48 ? 1.0 : Math.max(0, 1 - (t - 0.48) / 0.52);
+      } else {
+        paperOpacity = 1.0;
+      }
+      if (t >= 1) {
+        detachActive = false;
+        jitterY = 0;
+        if (!tornNotified) {
+          tornNotified = true;
+          if (window.AndroidPrinter) window.AndroidPrinter.onTorn();
+        }
+      } else {
+        keepRunning = true;
+      }
+    }
+
+    // 4. Smooth 3D inspection yaw interpolation
+    if (Math.abs(targetYaw - yaw) > 0.001) {
+      yaw += (targetYaw - yaw) * 0.16;
+      keepRunning = true;
+    } else {
+      yaw = targetYaw;
+    }
+    printer.group.rotation.y = yaw;
+
+    // 5. Update 3D mechanisms & curved paper mesh
+    printer.setMechState(wheelRad, state === 'PRINTING', state === 'READY', state === 'TORN', ledPulse, jitterX, jitterY);
+    printer.updatePaperGeometry(
+      feedProgress, dragX, dragY, ripProgress, ripFromLeft,
+      state === 'TORN', tornX, tornY, tornRot, tornZLift, paperOpacity
+    );
+
+    renderer.render(scene, camera);
+    if (keepRunning || touchMode !== 'NONE') {
+      requestAnimationFrame(frame);
+    } else {
+      awake = false;
+    }
+  }
+
+  window.addEventListener('resize', () => {
+    renderer.setSize(vw(), vh());
+    fitCamera();
+    wake();
+  });
+
+  renderer.domElement.addEventListener('webglcontextlost', (e) => e.preventDefault());
+  renderer.domElement.addEventListener('webglcontextrestored', () => location.reload());
+
+  // ------------------------------------------------------------------ Local Demo Modes (for headless screenshot QA)
+  if (DEMO === 'blindbox') {
+    window.printTicket({
+      orderNo: 42,
+      filmName: '柯达 炮塔 400',
+      filmMeta: 'ISO 400 / C-41',
+      paperName: 'Portra Endura',
+      formatName: '135 标准 (36张)',
+      opticName: '黑柔 Black Mist',
+      palette: ['#d9b88c', '#c97b54', '#58786d', '#3a4a5e', '#262321'],
+      timestamp: '17:20',
+    }, false);
+  } else if (DEMO === 'presetqr') {
+    // Synthesize exact CameraActivity preset QR share card (white card + square QR + 2 lines)
+    const c = document.createElement('canvas');
+    c.width = 480; c.height = 590;
+    const g = c.getContext('2d');
+    g.fillStyle = '#ffffff'; g.fillRect(0, 0, 480, 590);
+    g.fillStyle = '#141414';
+    // Realistic QR pattern
+    const cell = 14, ox = 40, oy = 40;
+    for (let j = 0; j < 29; j++) {
+      for (let i = 0; i < 29; i++) {
+        const finder = (i < 7 && j < 7) || (i > 21 && j < 7) || (i < 7 && j > 21);
+        const on = finder
+          ? (i % 6 === 0 || j % 6 === 0 || (i % 22 >= 2 && i % 22 <= 4 && j % 22 >= 2 && j % 22 <= 4))
+          : (((i * 17 + j * 31 + i * j) % 5) < 2);
+        if (on) g.fillRect(ox + i * cell, oy + j * cell, cell, cell);
+      }
+    }
+    g.fillStyle = '#1c1c1e'; g.font = '600 28px sans-serif'; g.textAlign = 'center';
+    g.fillText('Photo All 预设 · 暖冬街拍', 240, 505);
+    g.fillStyle = '#8e8e93'; g.font = '400 18px sans-serif';
+    g.fillText('用手机相机或 Photo All 扫码导入', 240, 545);
+    window.printShareCardData(c.toDataURL('image/png'), '↑ 向上拉撕下分享 ↑', false);
+  } else if (DEMO === 'filmcard') {
+    // Synthesize exact 2:3 FilmCard share card (1080x1620 -> 540x810)
+    const c = document.createElement('canvas');
+    c.width = 540; c.height = 810;
+    const g = c.getContext('2d');
+    g.fillStyle = '#f2efe8'; g.fillRect(0, 0, 540, 810);
+    g.fillStyle = '#e0a030'; g.fillRect(0, 0, 540, 330);
+    g.fillStyle = '#6b3a1e'; g.fillRect(0, 306, 540, 12);
+    g.fillStyle = '#16161a'; g.font = '700 28px sans-serif'; g.fillText('Photo All', 42, 60);
+    g.font = '700 46px sans-serif'; g.fillText('暖调胶卷', 42, 152);
+    g.font = '700 94px sans-serif'; g.fillText('400', 40, 294);
+    g.fillStyle = '#d6d1c7';
+    for (let r = 0; r < 5; r++) g.fillRect(42, 372 + r * 30, 456, 1.5);
+    g.fillStyle = '#16161a';
+    const qx = 42, qy = 550, qcell = 8;
+    for (let j = 0; j < 27; j++) for (let i = 0; i < 27; i++) {
+      if (((i * 13 + j * 29 + i * j) % 5) < 2) g.fillRect(qx + i * qcell, qy + j * qcell, qcell, qcell);
+    }
+    g.font = '700 22px sans-serif'; g.fillText('扫码装进相机', 284, 590);
+    g.fillStyle = '#e0a030'; g.fillRect(0, 800, 540, 10);
+    window.printShareCardData(c.toDataURL('image/png'), '↑ 向上拉撕下分享 ↑', false);
+  } else {
+    wake();
+    if (window.AndroidPrinter) window.AndroidPrinter.onReady();
+  }
+})();
+</script>
+</body>
+</html>

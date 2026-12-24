@@ -57,37 +57,41 @@ class FilmExposure(
     private val calibration: Calibration?,
     private val apply: (CaptureRequestOptions) -> Unit,
 ) {
+    private val stateLock = Any()
+
     /**
      * A zero-lag burst session runs the sensor this many stops under the meter (the
      * viewfinder shows it brighter): the RAW frames keep their highlights.
      */
-    var under = 0.0
+    @Volatile var under = 0.0
     /** Set while a Camera2 session (not CameraX) owns the camera: it takes the settings. */
-    var onSettings: (() -> Unit)? = null
+    @Volatile var onSettings: (() -> Unit)? = null
 
     // ----- settings, written by the activity, then push() -----------------------
     /** Film rules on: metering pattern, highlight protection, film ISO, calibrated WB. */
-    var filmRules = false
+    @Volatile var filmRules = false
     /** 0 the phone's matrix metering, 1 centre-weighted, 2 spot at the focus point. */
-    var metering = 0
-    var focusX = 0.5
-    var focusY = 0.5
+    @Volatile var metering = 0
+    @Volatile var focusX = 0.5
+    @Volatile var focusY = 0.5
     /** Upright (display) -> sensor rotation, for mapping the focus point onto the sensor. */
-    var sensorRotation = 90
-    var highlightProtect = false
+    @Volatile var sensorRotation = 90
+    /** Front camera previews are horizontally mirrored: flip horizontal tap coordinates for sensor regions. */
+    @Volatile var frontFacing = false
+    @Volatile var highlightProtect = false
     /** 0 50 Hz, 1 60 Hz, 2 off. */
-    var antibanding = 0
-    var evStops = 0.0
+    @Volatile var antibanding = 0
+    @Volatile var evStops = 0.0
     /** Film box speed to expose at, 0 for the HAL's own ISO choice. */
-    var filmIso = 0
+    @Volatile var filmIso = 0
     /** Manual exposure overrides all metering; null = auto. */
-    var manual: Exposure? = null
+    @Volatile var manual: Exposure? = null
     /** Fixed colour temperature; null = auto white balance. */
-    var fixedKelvin: Double? = null
+    @Volatile var fixedKelvin: Double? = null
     /** HAL white balance preset when film rules are off (CONTROL_AWB_MODE_*). */
-    var awbPreset = CaptureRequest.CONTROL_AWB_MODE_AUTO
+    @Volatile var awbPreset = CaptureRequest.CONTROL_AWB_MODE_AUTO
     /** Manual focus distance in diopters; null = autofocus. */
-    var focusDiopters: Float? = null
+    @Volatile var focusDiopters: Float? = null
 
     // ----- live state from capture results ---------------------------------------
     @Volatile var live: Exposure? = null
@@ -125,11 +129,19 @@ class FilmExposure(
      * noise with its square). CameraX's DNG headers repeat one old capture result.
      */
     fun stillMetadata(still: Exposure?): Triple<FloatArray?, Float, Float> {
+        val neutral = run {
+            val kelvin = fixedKelvin
+            val cal = calibration
+            if (filmRules && kelvin != null && cal != null && cal.valid) {
+                val (r, b) = cal.pointAt(kelvin)
+                if (r > 0 && b > 0 && r.isFinite() && b.isFinite()) floatArrayOf(r.toFloat(), 1f, b.toFloat()) else liveNeutral
+            } else liveNeutral
+        }
         val noise = liveNoise
         val base = liveSensorIso
-        if (noise == null || base <= 0) return Triple(liveNeutral, 0f, 0f)
+        if (noise == null || base <= 0) return Triple(neutral, 0f, 0f)
         val k = (still?.iso ?: base).toDouble() / base
-        return Triple(liveNeutral, (noise.first * k).toFloat(), (noise.second * k * k).toFloat())
+        return Triple(neutral, (noise.first * k).toFloat(), (noise.second * k * k).toFloat())
     }
 
     /** The exposure currently frozen on the sensor (a still or burst in progress), or null. */
@@ -158,12 +170,13 @@ class FilmExposure(
     private val torchMaxLevel: Int = if (Build.VERSION.SDK_INT >= 35)
         chars.get(CameraCharacteristics.FLASH_TORCH_STRENGTH_MAX_LEVEL) ?: 1 else 1
     /** The next still fires the flash (AE meters with a pre-flash); single-frame flash. */
-    var flashShot = false
+    @Volatile var flashShot = false
         private set
 
     fun armFlash(on: Boolean) {
         android.util.Log.i(TAG, "flash armed $on (${describe()})")
-        flashShot = on; push()
+        synchronized(stateLock) { flashShot = on }
+        push()
     }
 
     /** The live as-shot neutral (camera rgb, g = 1): the room light the camera balanced for. */
@@ -177,21 +190,21 @@ class FilmExposure(
     }
 
     /** The flash LED is lit (for a flash frame); only together with a hold. */
-    var torch = false
+    @Volatile var torch = false
         private set
     /**
      * Steady fill light: the flash LED lit as a torch all the time, at this share of its
      * strength (the strength only where the phone lets it be set). Null: off.
      */
-    var steadyLight: Float? = null
+    @Volatile var steadyLight: Float? = null
     /** Android 16 AE priority: the HAL keeps our ISO and meters with the shutter. */
     val isoPriority: Boolean = Build.VERSION.SDK_INT >= 36 &&
         chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_PRIORITY_MODES)
             ?.contains(CameraMetadata.CONTROL_AE_PRIORITY_MODE_SENSOR_SENSITIVITY_PRIORITY) == true
 
-    private var highlightBias = 0.0  // film rules: stops taken off for clipped highlights
-    private var lastHighlightStep = 0L
-    private var hold: Exposure? = null
+    @Volatile private var highlightBias = 0.0  // film rules: stops taken off for clipped highlights
+    @Volatile private var lastHighlightStep = 0L
+    @Volatile private var hold: Exposure? = null
     private var frames = 0
 
     val captureCallback = object : CameraCaptureSession.CaptureCallback() {
@@ -246,7 +259,11 @@ class FilmExposure(
 
     fun push() {
         val direct = onSettings
-        if (direct != null) direct() else apply(options())
+        if (direct != null) direct()
+        else {
+            val opts = synchronized(stateLock) { options() }
+            apply(opts)
+        }
     }
 
     /**
@@ -255,22 +272,30 @@ class FilmExposure(
      * slowly once <0.3% does; at most one step per 300 ms so the HAL can settle.
      */
     fun onPreviewHighlights(clipped: Float) {
-        if (!filmRules || !highlightProtect || manual != null || hold != null) {
-            if (highlightBias != 0.0 && (!filmRules || !highlightProtect)) { highlightBias = 0.0; push() }
-            return
+        val changed = synchronized(stateLock) {
+            if (!filmRules || !highlightProtect || manual != null || hold != null || flashShot || torch) {
+                if (highlightBias != 0.0 && (!filmRules || !highlightProtect)) {
+                    highlightBias = 0.0
+                    true
+                } else false
+            } else {
+                val now = System.currentTimeMillis()
+                if (now - lastHighlightStep < 300) false
+                else {
+                    val next = when {
+                        clipped > 0.015f -> max(-2.0, highlightBias - 1.0 / 3)
+                        clipped < 0.003f && highlightBias < 0 -> min(0.0, highlightBias + 1.0 / 6)
+                        else -> highlightBias
+                    }
+                    if (next != highlightBias) {
+                        highlightBias = next
+                        lastHighlightStep = now
+                        true
+                    } else false
+                }
+            }
         }
-        val now = System.currentTimeMillis()
-        if (now - lastHighlightStep < 300) return
-        val next = when {
-            clipped > 0.015f -> max(-2.0, highlightBias - 1.0 / 3)
-            clipped < 0.003f && highlightBias < 0 -> min(0.0, highlightBias + 1.0 / 6)
-            else -> highlightBias
-        }
-        if (next != highlightBias) {
-            highlightBias = next
-            lastHighlightStep = now
-            push()
-        }
+        if (changed) push()
     }
 
     /**
@@ -312,17 +337,20 @@ class FilmExposure(
     /** Freezes [e] on the sensor (for a still or a burst), then [release]s back to metering. */
     fun hold(e: Exposure) {
         android.util.Log.i(TAG, "hold ${e.label()} (${describe()})")
-        hold = e; push()
+        synchronized(stateLock) { hold = e }
+        push()
     }
     fun release() {
         android.util.Log.i(TAG, "release (${describe()})")
-        hold = null; torch = false; flashShot = false; push()
+        synchronized(stateLock) { hold = null; torch = false; flashShot = false }
+        push()
     }
 
     /** Lights or puts out the flash LED for the next frames of a held exposure. */
     fun lightTorch(on: Boolean) {
         android.util.Log.i(TAG, "torch $on (${describe()})")
-        torch = on; push()
+        synchronized(stateLock) { torch = on }
+        push()
     }
 
     /**
@@ -411,12 +439,14 @@ class FilmExposure(
     }
 
     /** The settings for a Camera2 request builder (a zero-lag session). */
-    fun fill(builder: CaptureRequest.Builder) = fill(object : RequestSink {
-        override fun <T : Any> put(key: CaptureRequest.Key<T>, value: T): RequestSink {
-            builder.set(key, value)
-            return this
-        }
-    })
+    fun fill(builder: CaptureRequest.Builder) = synchronized(stateLock) {
+        fill(object : RequestSink {
+            override fun <T : Any> put(key: CaptureRequest.Key<T>, value: T): RequestSink {
+                builder.set(key, value)
+                return this
+            }
+        })
+    }
 
     /**
      * The camera driver restarted on a RAW shot with the lens shading map and the preset
@@ -431,6 +461,14 @@ class FilmExposure(
      * curve the film simulation needs as scene light.
      */
     var systemTone = false
+
+    /**
+     * A lens that only gives its JPEG (变焦): the phone's camera as its own app runs it, the
+     * look then coloured by a LUT and nothing else. None of the film's requests: no lens
+     * shading statistics, no flicker or white-balance preset of ours, no film metering, ISO
+     * or highlight hold; only the user's own EV, manual exposure, focus and light.
+     */
+    var systemLook = false
 
     /** The lens a logical camera reports it is using (LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID), if it does. */
     @Volatile var activePhysical: String? = null
@@ -486,7 +524,7 @@ class FilmExposure(
                 return this
             }
         }
-        if (!plain) {
+        if (!plain && !systemLook) {
             o.put(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
             if (!systemTone) o.put(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_PRESET_CURVE)
                 .put(CaptureRequest.TONEMAP_PRESET_CURVE, CaptureRequest.TONEMAP_PRESET_CURVE_SRGB)
@@ -509,7 +547,7 @@ class FilmExposure(
             val range = compensationRange
             val index = (bias / compensationStep).roundToInt().let { if (range != null) it.coerceIn(range.lower, range.upper) else it }
             o.put(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, index)
-            o.put(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, when (antibanding) {
+            if (!systemLook) o.put(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, when (antibanding) {
                 0 -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
                 1 -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ
                 else -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF
@@ -546,14 +584,18 @@ class FilmExposure(
             // the matching camera -> sRGB matrix, instead of the HAL's preset guess.
             val (r, b) = cal.pointAt(kelvin)
             val ccm = cal.cameraToSrgb(kelvin)
-            o.put(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
-                .put(CaptureRequest.COLOR_CORRECTION_MODE,
-                    CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-                .put(CaptureRequest.COLOR_CORRECTION_GAINS,
-                    RggbChannelVector(Calibration.clampGain(1 / r).toFloat(), 1f, 1f, Calibration.clampGain(1 / b).toFloat()))
-                .put(CaptureRequest.COLOR_CORRECTION_TRANSFORM,
-                    ColorSpaceTransform(Array(9) { Rational((ccm[it] * 10000).roundToInt(), 10000) }))
-        } else o.put(CaptureRequest.CONTROL_AWB_MODE, if (filmRules) CaptureRequest.CONTROL_AWB_MODE_AUTO else awbPreset)
+            if (r > 0 && b > 0 && r.isFinite() && b.isFinite() && ccm.all { it.isFinite() }) {
+                o.put(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
+                    .put(CaptureRequest.COLOR_CORRECTION_MODE,
+                        CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+                    .put(CaptureRequest.COLOR_CORRECTION_GAINS,
+                        RggbChannelVector(Calibration.clampGain(1 / r).toFloat(), 1f, 1f, Calibration.clampGain(1 / b).toFloat()))
+                    .put(CaptureRequest.COLOR_CORRECTION_TRANSFORM,
+                        ColorSpaceTransform(Array(9) { Rational((ccm[it] * 10000).roundToInt(), 10000) }))
+            } else {
+                o.put(CaptureRequest.CONTROL_AWB_MODE, if (systemLook) CaptureRequest.CONTROL_AWB_MODE_AUTO else awbPreset)
+            }
+        } else o.put(CaptureRequest.CONTROL_AWB_MODE, if (systemLook) CaptureRequest.CONTROL_AWB_MODE_AUTO else awbPreset)
 
         focusDiopters?.let {
             o.put(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
@@ -585,11 +627,14 @@ class FilmExposure(
         return MeteringRectangle(x0, y0, max(1, x1 - x0), max(1, y1 - y0), MeteringRectangle.METERING_WEIGHT_MAX)
     }
 
-    // Upright viewfinder (u right, v down) -> sensor coordinates; regions follow the zoomed field of view.
-    private fun toSensor(u: Double, v: Double): Pair<Double, Double> = when (sensorRotation) {
-        90 -> v to 1 - u
-        180 -> 1 - u to 1 - v
-        270 -> 1 - v to u
-        else -> u to v
+    // Upright viewfinder (u right, v down) -> sensor coordinates; front camera previews are horizontally mirrored.
+    private fun toSensor(u: Double, v: Double): Pair<Double, Double> {
+        val x = if (frontFacing) 1.0 - u else u
+        return when (sensorRotation) {
+            90 -> v to 1 - x
+            180 -> 1 - x to 1 - v
+            270 -> 1 - v to x
+            else -> x to v
+        }
     }
 }

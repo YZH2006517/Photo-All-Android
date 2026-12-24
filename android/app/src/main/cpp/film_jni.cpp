@@ -223,11 +223,20 @@ JNIEXPORT jobjectArray JNICALL Java_org_photoall_film_engine_FilmNative_names(JN
   return nullptr;
 }
 
+// The output asked for: 0 sRGB, 1 Display P3 (8 bits); 16 + 0 / 1 / 2 a deep develop in sRGB,
+// Display P3 or Adobe RGB (see DevelopOptions::deep).
+static void set_output(film::DevelopOptions &options, jint output)
+{
+  options.deep = output >= 16;
+  if(options.deep) options.deep_space = static_cast<film::DeepSpace>(std::min(output - 16, 2));
+  options.output = output == 1 ? film::ColourSpace::DisplayP3 : film::ColourSpace::Srgb;
+}
+
 // Returns {width, height, passes, peak image bytes, gpu microseconds}; pixels stay
 // in the handle until copyResult().
 JNIEXPORT jlongArray JNICALL Java_org_photoall_film_engine_FilmNative_develop(
     JNIEnv *env, jclass, jlong handle_value, jobject bitmap, jboolean source_p3, jobjectArray names,
-    jfloatArray values, jint max_long_edge, jfloat exposure_ev, jint seed, jboolean output_p3)
+    jfloatArray values, jint max_long_edge, jfloat exposure_ev, jint seed, jint output)
 {
   JNI_TRY
   Handle *handle = handle_of(handle_value);
@@ -268,7 +277,7 @@ JNIEXPORT jlongArray JNICALL Java_org_photoall_film_engine_FilmNative_develop(
   options.max_long_edge = max_long_edge;
   options.exposure_ev = exposure_ev;
   options.seed = static_cast<uint32_t>(seed);
-  options.output = output_p3 ? film::ColourSpace::DisplayP3 : film::ColourSpace::Srgb;
+  set_output(options, output);
   options.stages = stages;
 
   std::string error;
@@ -297,7 +306,7 @@ JNIEXPORT jlongArray JNICALL Java_org_photoall_film_engine_FilmNative_develop(
 // Returns {width, height, passes, peak bytes, gpu us, TIFF orientation}.
 JNIEXPORT jlongArray JNICALL Java_org_photoall_film_engine_FilmNative_developDng(
     JNIEnv *env, jclass, jlong handle_value, jobjectArray paths, jobjectArray names, jfloatArray values,
-    jint max_long_edge, jfloat exposure_ev, jint seed, jboolean output_p3, jfloat match_key, jfloat local_tone,
+    jint max_long_edge, jfloat exposure_ev, jint seed, jint output, jfloat match_key, jfloat local_tone,
     jfloat chroma_denoise, jfloat raw_denoise,
     jfloatArray neutral_override, jfloat noise_s, jfloat noise_o, jfloatArray flash_mix,
     jfloatArray flash_white, jfloatArray frame_exposure)
@@ -372,7 +381,7 @@ JNIEXPORT jlongArray JNICALL Java_org_photoall_film_engine_FilmNative_developDng
         // an error escaping a std::thread ends the process: it becomes this frame's error
         try
         {
-          if(film::parse_dng(datas[i], sizes[i], raws[i], errors[i], has_neutral ? neutral : nullptr) && noise_s > 0.0f)
+          if(film::parse_dng(datas[i], sizes[i], raws[i], errors[i], has_neutral ? neutral : nullptr, max_long_edge) && noise_s > 0.0f)
           {
             raws[i].noise_scale = noise_s;
             raws[i].noise_offset = noise_o;
@@ -412,7 +421,7 @@ JNIEXPORT jlongArray JNICALL Java_org_photoall_film_engine_FilmNative_developDng
   options.max_long_edge = max_long_edge;
   options.exposure_ev = exposure_ev;
   options.seed = static_cast<uint32_t>(seed);
-  options.output = output_p3 ? film::ColourSpace::DisplayP3 : film::ColourSpace::Srgb;
+  set_output(options, output);
   options.stages = stages;
   options.match_key = match_key;
   options.local_tone = local_tone;
@@ -562,6 +571,66 @@ JNIEXPORT void JNICALL Java_org_photoall_film_engine_FilmNative_copyResult(JNIEn
     std::memcpy(static_cast<uint8_t *>(pixels) + static_cast<size_t>(y) * info.stride,
                 &last.rgba8[static_cast<size_t>(y) * last.width * 4], static_cast<size_t>(last.width) * 4);
   AndroidBitmap_unlockPixels(env, bitmap);
+  JNI_CATCH(env)
+  return;
+}
+
+// The last deep develop's pixels put after what `path` already holds (a TIFF's header):
+// 16-bit RGB, little endian, rows from the top once turned clockwise by `degrees`.
+JNIEXPORT void JNICALL Java_org_photoall_film_engine_FilmNative_appendDeep(JNIEnv *env, jclass, jlong handle_value,
+                                                                          jstring path, jint degrees)
+{
+  JNI_TRY
+  Handle *handle = handle_of(handle_value);
+  std::lock_guard<std::mutex> lock(handle->mutex);
+  const film::DevelopResult &last = handle->last;
+  const size_t w = static_cast<size_t>(last.width), h = static_cast<size_t>(last.height);
+  if(last.rgb16.empty() || last.rgb16.size() != w * h * 3)
+  {
+    throw_java(env, "no 16-bit develop to write");
+    return;
+  }
+  const char *chars = env->GetStringUTFChars(path, nullptr);
+  FILE *f = std::fopen(chars, "ab");
+  env->ReleaseStringUTFChars(path, chars);
+  if(!f)
+  {
+    throw_java(env, "cannot open the file to write");
+    return;
+  }
+  const uint16_t *px = last.rgb16.data();
+  bool ok = true;
+  if(degrees == 0) ok = std::fwrite(px, 6, w * h, f) == w * h;
+  else
+  {
+    const bool side = degrees == 90 || degrees == 270;
+    const size_t ow = side ? h : w, oh = side ? w : h;
+    std::vector<uint16_t> row(ow * 3);
+    for(size_t y = 0; ok && y < oh; y++)
+    {
+      for(size_t x = 0; x < ow; x++)
+      {
+        const size_t sx = degrees == 90 ? y : degrees == 180 ? w - 1 - x : w - 1 - y;
+        const size_t sy = degrees == 90 ? h - 1 - x : degrees == 180 ? h - 1 - y : x;
+        std::memcpy(&row[x * 3], px + (sy * w + sx) * 3, 6);
+      }
+      ok = std::fwrite(row.data(), 6, ow, f) == ow;
+    }
+  }
+  if(std::fclose(f) != 0) ok = false;
+  if(!ok) throw_java(env, "写文件失败，可能是存储空间不足");
+  JNI_CATCH(env)
+  return;
+}
+
+// The last develop's pixels given back (a 50 MP deep one holds half a gigabyte).
+JNIEXPORT void JNICALL Java_org_photoall_film_engine_FilmNative_dropResult(JNIEnv *env, jclass, jlong handle_value)
+{
+  JNI_TRY
+  Handle *handle = handle_of(handle_value);
+  std::lock_guard<std::mutex> lock(handle->mutex);
+  std::vector<uint8_t>().swap(handle->last.rgba8);
+  std::vector<uint16_t>().swap(handle->last.rgb16);
   JNI_CATCH(env)
   return;
 }

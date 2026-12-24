@@ -45,6 +45,7 @@ import org.photoall.film.ui.Style
 import java.util.concurrent.Executors
 import kotlin.math.min
 import kotlin.math.roundToInt
+import org.photoall.film.ui.hapticFeedback
 
 /**
  * The border editor: the photo on a quiet grid, its border drawn live, and a floating
@@ -154,11 +155,11 @@ class FrameActivity : Activity() {
         panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = GradientDrawable().apply { setColor(cardColor); cornerRadius = dp(24).toFloat() }
-            elevation = dp(10).toFloat()
+            background = glass(24f, 0x33ffffff)
             visibility = View.GONE
             addView(panelTitle, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
             addView(MaxHeightScroll(this@FrameActivity, (resources.displayMetrics.heightPixels * 0.34f).toInt()).apply {
+                setOnScrollChangeListener { v, _, _, _, _ -> redrawGlass(v) }
                 isVerticalScrollBarEnabled = false
                 overScrollMode = View.OVER_SCROLL_NEVER
                 addView(panelBody, FrameLayout.LayoutParams(-1, -2))
@@ -180,6 +181,9 @@ class FrameActivity : Activity() {
             }, LinearLayout.LayoutParams(0, -1, 1f))
         }
 
+        org.photoall.film.ui.LiquidKeys.keepDrawn(panel)
+        // a fold opened or a card grew: what moved reads the grid where it now stands
+        panel.viewTreeObserver.addOnGlobalLayoutListener { if (panel.visibility == View.VISIBLE) redrawGlass(panel) }
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutTransition = LayoutTransition().apply {
@@ -210,6 +214,8 @@ class FrameActivity : Activity() {
                 maxOf(1, it.height * 260 / maxOf(it.width, it.height)), true) }
             runOnUiThread {
                 small = photo; tiny = t; palette = p; data = d
+                // 经典: the ground in this photo's colours, in place of the grid
+                photo?.let { ph -> (window.decorView.findViewById<android.view.ViewGroup>(android.R.id.content).getChildAt(0))?.let { org.photoall.film.ui.Style.photoGround(this, it, ph) } }
                 refresh()
                 tab?.let { fillPanel(it) }
             }
@@ -352,7 +358,8 @@ class FrameActivity : Activity() {
             panel.alpha = 0f
             panel.translationY = dp(24).toFloat()
             panel.animate().alpha(1f).translationY(0f).setDuration(280)
-                .setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
+                .setInterpolator(android.view.animation.DecelerateInterpolator(2f))
+                .withEndAction { redrawGlass(panel) }.start()
         }
     }
 
@@ -377,9 +384,10 @@ class FrameActivity : Activity() {
         }
         panelBody.removeAllViews()
         panelBody.addView(body, FrameLayout.LayoutParams(-1, -2))
+        followScrolls(body)
         if (animate) {
             body.alpha = 0f; body.translationX = dp(12).toFloat()
-            body.animate().alpha(1f).translationX(0f).setDuration(200).start()
+            body.animate().alpha(1f).translationX(0f).setDuration(200).withEndAction { redrawGlass(body) }.start()
         }
     }
 
@@ -394,7 +402,7 @@ class FrameActivity : Activity() {
         for (preset in FrameDesign.presets) {
             val thumb = ImageView(this@FrameActivity).apply {
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                background = GradientDrawable().apply { setColor(fillColor); cornerRadius = dp(12).toFloat() }
+                background = glass(12f)
                 setPadding(dp(6), dp(6), dp(6), dp(6))
             }
             strip.addView(LinearLayout(this@FrameActivity).apply {
@@ -675,6 +683,25 @@ class FrameActivity : Activity() {
         }
     }
 
+    /**
+     * Clear liquid glass ([Style.Glass]: on Android 13+ it bends the page's grid under it, older
+     * phones get its frosted look). Drawn by us in every style, a few shader passes a frame.
+     */
+    private fun glass(radiusDp: Float, tint: Int = 0x1fffffff) =
+        Style.Glass(resources.displayMetrics.density, tint, radiusDp * resources.displayMetrics.density)
+
+    /** The glass in [v] reads what is under it again (after a scroll or a slide). */
+    private fun redrawGlass(v: View) {
+        if (v.background is Style.Glass) v.invalidate()
+        if (v is ViewGroup) for (i in 0 until v.childCount) redrawGlass(v.getChildAt(i))
+    }
+
+    /** Each sideways strip in [v]: its glass redrawn as it scrolls (a scrolled view is not drawn again). */
+    private fun followScrolls(v: View) {
+        if (v is HorizontalScrollView) v.setOnScrollChangeListener { s, _, _, _, _ -> redrawGlass(s) }
+        if (v is ViewGroup) for (i in 0 until v.childCount) followScrolls(v.getChildAt(i))
+    }
+
     private fun section(text: String, first: Boolean = false) = TextView(this).apply {
         this.text = text; textSize = 12f; setTextColor(text2Color); letterSpacing = 0.04f
         setPadding(0, if (first) 0 else dp(12), 0, dp(6))
@@ -695,7 +722,7 @@ class FrameActivity : Activity() {
     }
 
     private fun paintChip(v: TextView, on: Boolean) {
-        v.background = GradientDrawable().apply { setColor(if (on) textColor else fillColor); cornerRadius = dp(17).toFloat() }
+        v.background = if (on) GradientDrawable().apply { setColor(textColor); cornerRadius = dp(17).toFloat() } else glass(17f)
         v.setTextColor(if (on) cardColor else textColor)
         v.typeface = if (on) Style.medium else Typeface.DEFAULT
     }
@@ -819,7 +846,7 @@ class FrameActivity : Activity() {
                 val full = turned(raw).also { if (it !== raw) raw.recycle() }
                 val framed = FrameDesigner.render(full, snapshot, d, maxLong = 8192)
                 full.recycle()
-                Photos.saveJpeg(this, framed, name.removeSuffix(".jpg") + "_frame.jpg", store[Settings.JPEG_QUALITY].roundToInt(),
+                Photos.saveJpeg(this, framed, name.removeSuffix(".jpg").removeSuffix(".png") + "_frame.jpg", store[Settings.JPEG_QUALITY].roundToInt(),
                     listOf(description, "边框 ${snapshot.border.label}").filter { it.isNotEmpty() }.joinToString(" · "),
                     ShotInfo.read(this, uri), private = private)
                 framed.recycle()
@@ -926,7 +953,7 @@ class FrameActivity : Activity() {
         private val pickUp = Runnable {
             if (mode == PlaceMode.HOLD) {
                 begin(); mode = PlaceMode.MOVING; touching = true
-                performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                hapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
                 live()
             }
         }
@@ -1164,7 +1191,7 @@ class FrameActivity : Activity() {
                                 // a double tap: the corners, to size it
                                 lastTapAt = 0L
                                 begin(); mode = PlaceMode.SIZING
-                                performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
+                                hapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
                                 invalidate()
                             } else if (tap) { lastTapAt = now; lastTapX = e.x; lastTapY = e.y }
                         }

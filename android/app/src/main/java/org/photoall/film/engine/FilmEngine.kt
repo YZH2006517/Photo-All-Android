@@ -100,7 +100,21 @@ data class DevelopOptions(
      * Null = measured.
      */
     val frameExposure: FloatArray? = null,
-)
+    /**
+     * A file of the develop's own precision: 16 bits a channel in this space (sRGB, Display P3
+     * or Adobe RGB), kept in the engine for [FilmEngine.appendDeep], the bitmap the same picture
+     * in 8 bits. The look is the sRGB develop's; [displayP3] is ignored. Null: an ordinary one.
+     */
+    val deep: ColorSpace.Named? = null,
+) {
+    internal val output: Int get() = when (deep) {
+        null -> if (displayP3) 1 else 0
+        ColorSpace.Named.ADOBE_RGB -> 18
+        ColorSpace.Named.DISPLAY_P3 -> 17
+        else -> 16
+    }
+    internal val space: ColorSpace get() = ColorSpace.get(deep ?: if (displayP3) ColorSpace.Named.DISPLAY_P3 else ColorSpace.Named.SRGB)
+}
 
 class Developed(
     val bitmap: Bitmap,
@@ -110,6 +124,8 @@ class Developed(
     val gpuMs: Double,
     /** The develop's record: "section\tkey\tvalue" lines. */
     val info: String = "",
+    /** How far the engine's own pixels still have to turn to stand upright (a DNG's); [bitmap] is. */
+    val turned: Int = 0,
 )
 
 /**
@@ -129,12 +145,16 @@ class FilmEngine private constructor(private var handle: Long) : AutoCloseable {
         org.photoall.film.CrashReport.stage("冲洗 ${source.width}×${source.height}")
         val rgba = if (source.config == Bitmap.Config.ARGB_8888) source else source.copy(Bitmap.Config.ARGB_8888, false)
         val sourceP3 = rgba.colorSpace?.let { it == ColorSpace.get(ColorSpace.Named.DISPLAY_P3) } ?: false
-        val info = FilmNative.develop(
-            checkOpen(), rgba, sourceP3,
-            params.keys.toTypedArray(), params.values.toFloatArray(),
-            options.maxLongEdge, options.exposureEv, options.seed, options.displayP3,
-        )
-        val space = ColorSpace.get(if (options.displayP3) ColorSpace.Named.DISPLAY_P3 else ColorSpace.Named.SRGB)
+        val info = try {
+            FilmNative.develop(
+                checkOpen(), rgba, sourceP3,
+                params.keys.toTypedArray(), params.values.toFloatArray(),
+                options.maxLongEdge, options.exposureEv, options.seed, options.output,
+            )
+        } finally {
+            if (rgba !== source) rgba.recycle()
+        }
+        val space = options.space
         val out = Bitmap.createBitmap(info[0].toInt(), info[1].toInt(), Bitmap.Config.ARGB_8888, false, space)
         FilmNative.copyResult(handle, out)
         org.photoall.film.CrashReport.stage("冲洗完成")
@@ -159,26 +179,28 @@ class FilmEngine private constructor(private var handle: Long) : AutoCloseable {
         org.photoall.film.CrashReport.stage("从 RAW 冲洗 ${sources.size} 帧")
         val info = FilmNative.developDng(
             checkOpen(), sources.toTypedArray(), params.keys.toTypedArray(), params.values.toFloatArray(),
-            options.maxLongEdge, options.exposureEv, options.seed, options.displayP3, options.matchKey,
+            options.maxLongEdge, options.exposureEv, options.seed, options.output, options.matchKey,
             options.localTone, options.chromaDenoise, options.rawDenoise,
             options.neutral, options.noiseScale, options.noiseOffset, options.flash, options.flashWhite,
             options.frameExposure,
         )
         val developedAt = System.nanoTime()
-        val space = ColorSpace.get(if (options.displayP3) ColorSpace.Named.DISPLAY_P3 else ColorSpace.Named.SRGB)
+        val space = options.space
         var out = Bitmap.createBitmap(info[0].toInt(), info[1].toInt(), Bitmap.Config.ARGB_8888, false, space)
         FilmNative.copyResult(handle, out)
         val copiedAt = System.nanoTime()
         val degrees = when (info[5].toInt()) { 6 -> 90f; 3 -> 180f; 8 -> 270f; else -> 0f }
         if (degrees != 0f) {
+            val prev = out
             val upright = android.graphics.Matrix().apply { postRotate(degrees) }
-            out = Bitmap.createBitmap(out, 0, 0, out.width, out.height, upright, true)
+            out = Bitmap.createBitmap(prev, 0, 0, prev.width, prev.height, upright, true)
+            if (out !== prev) prev.recycle()
         }
         val rotatedAt = System.nanoTime()
         org.photoall.film.CrashReport.stage("冲洗完成")
         val timing = "冲洗结果\t取图 / 旋转\t%.0f / %.0f ms\n".format(java.util.Locale.US,
             (copiedAt - developedAt) / 1e6, (rotatedAt - copiedAt) / 1e6)
-        return Developed(out, info[2].toInt(), info[3], info[4] / 1000.0, FilmNative.lastNote(handle) + timing)
+        return Developed(out, info[2].toInt(), info[3], info[4] / 1000.0, FilmNative.lastNote(handle) + timing, degrees.toInt())
     }
 
     /**
@@ -194,6 +216,12 @@ class FilmEngine private constructor(private var handle: Long) : AutoCloseable {
      */
     fun setCreativeLut(rgb: ByteArray?, size: Int, strength: Float) =
         FilmNative.setCreativeLut(checkOpen(), rgb, size, strength)
+
+    /** The last [DevelopOptions.deep] develop's pixels, after what [file] holds (a TIFF's header), turned by [degrees]. */
+    fun appendDeep(file: java.io.File, degrees: Int) = FilmNative.appendDeep(checkOpen(), file.path, degrees)
+
+    /** Gives back the memory of the last develop's pixels (copied out already). */
+    fun dropResult() = FilmNative.dropResult(checkOpen())
 
     override fun close() {
         if (handle != 0L) FilmNative.destroy(handle)
@@ -277,9 +305,11 @@ internal object FilmNative {
     @JvmStatic external fun develop(
         handle: Long, source: Bitmap, sourceP3: Boolean,
         names: Array<String>, values: FloatArray,
-        maxLongEdge: Int, exposureEv: Float, seed: Int, outputP3: Boolean,
+        maxLongEdge: Int, exposureEv: Float, seed: Int, output: Int,
     ): LongArray
     @JvmStatic external fun copyResult(handle: Long, bitmap: Bitmap)
+    @JvmStatic external fun appendDeep(handle: Long, path: String, degrees: Int)
+    @JvmStatic external fun dropResult(handle: Long)
     @JvmStatic external fun lastNote(handle: Long): String
     @JvmStatic external fun setCreativeLut(handle: Long, rgb: ByteArray?, size: Int, strength: Float)
     /** CCD camera emulation (cpp/digicam.cpp) from [src] into [dst], both ARGB_8888 of one size. */
@@ -290,7 +320,7 @@ internal object FilmNative {
     @JvmStatic external fun bufferRelease(handle: Long)
     @JvmStatic external fun developDng(
         handle: Long, paths: Array<Any>, names: Array<String>, values: FloatArray,
-        maxLongEdge: Int, exposureEv: Float, seed: Int, outputP3: Boolean, matchKey: Float, localTone: Float,
+        maxLongEdge: Int, exposureEv: Float, seed: Int, output: Int, matchKey: Float, localTone: Float,
         chromaDenoise: Float, rawDenoise: Float,
         neutral: FloatArray?, noiseScale: Float, noiseOffset: Float, flash: FloatArray?, flashWhite: FloatArray?,
         frameExposure: FloatArray?,

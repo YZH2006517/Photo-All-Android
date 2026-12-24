@@ -38,7 +38,7 @@ import kotlin.math.roundToInt
 class LightboxActivity : Activity() {
     private val loader = Executors.newFixedThreadPool(3)
     private val cache = object : LruCache<String, Bitmap>(
-        minOf(256L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 2).toInt()) {
+        minOf(48L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 8).toInt()) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
     private class Probe(val aspect: Float, val orientation: Int, val width: Int, val height: Int)
@@ -83,10 +83,15 @@ class LightboxActivity : Activity() {
     /** Taken off the table by 清理排除: not shown here, never deleted. */
     private var hiddenNames: MutableSet<String> = mutableSetOf()
 
+    private var tetherKind: String? = null
+    private var tetherEntries: List<org.photoall.tether.develop.Library.Entry> = emptyList()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // the light table's own style (its settings), not the app's theme
         Style.applyTheme(this, LightboxLook.theme(this))
         super.onCreate(savedInstanceState)
+        tetherKind = intent.getStringExtra(ViewerActivity.TETHER_KIND)
+        if (tetherKind != null) org.photoall.tether.TetherRuntime.ensureInit(this)
         favoritesOnly = intent.getBooleanExtra(ViewerActivity.FAVORITES, false)
         film = intent.getStringExtra(ViewerActivity.FILM)
         privateOnly = intent.getBooleanExtra(ViewerActivity.PRIVATE, false)
@@ -154,7 +159,7 @@ class LightboxActivity : Activity() {
                 // the same pale capsule as the tools below
                 pill = true
                 background = LightboxLook.glass(resources.displayMetrics.density, 0x1affffff)
-                trackColor = Color.TRANSPARENT; indicatorColor = LightboxLook.indicator
+                trackColor = Color.TRANSPARENT; indicatorColor = if (classicClear) 0x66ffffff else LightboxLook.indicator
                 onText = LightboxLook.chosenInk; offText = LightboxLook.inkSoft
             }
         }
@@ -221,7 +226,7 @@ class LightboxActivity : Activity() {
         }
         if (LightboxLook.capsule) {
             // 经典: a plain dark card round the table, its corners concentric with the table's
-            housing.background = LightboxLook.card(resources.displayMetrics.density)
+            housing.background = if (classicClear) null else LightboxLook.card(resources.displayMetrics.density)
             housing.elevation = 0f
         }
         housingLook = housing.background
@@ -248,9 +253,12 @@ class LightboxActivity : Activity() {
                 // 经典: one glass capsule, the keys joined in it, words only; as wide as the table
                 setPadding(dp(18), dp(10), dp(18), dp(12))
                 addView(LinearLayout(this@LightboxActivity).apply {
-                    background = LightboxLook.glass(resources.displayMetrics.density, 0x1fffffff)
+                    if (!classicClear) background = LightboxLook.glass(resources.displayMetrics.density, 0x1fffffff)
                     setPadding(dp(4), dp(4), dp(4), dp(4))
-                    for (t in listOf(heart, reject, loupe, play, settingsTool)) addView(t.view, LinearLayout.LayoutParams(0, -1, 1f))
+                    for (t in listOf(heart, reject, loupe, play, settingsTool)) addView(t.view, LinearLayout.LayoutParams(0, -1, 1f).apply {
+                        // apart: each key its own glass, room for its rim and its swell
+                        if (classicClear) { marginStart = dp(4); marginEnd = dp(4) }
+                    })
                 }, LinearLayout.LayoutParams(-1, dp(50)))
             } else {
                 setPadding(dp(8), dp(2), dp(8), dp(6))
@@ -261,10 +269,10 @@ class LightboxActivity : Activity() {
         }
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Style.BG)
+            background = org.photoall.film.ui.Style.ground()
             setOnApplyWindowInsetsListener { view, insets ->
                 // immersive: edge to edge, into the camera's cutout too
-                val bars = if (immersive) android.graphics.Insets.NONE
+                val bars = if (immersive || classicClear) android.graphics.Insets.NONE
                     else insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
                 insets
@@ -275,7 +283,19 @@ class LightboxActivity : Activity() {
         requestedOrientation = chosen
         watchOrientation()
         arrange()
-        if (LightboxLook.capsule) {
+        if (classicClear) {
+            // 经典: no frosted mirror of the table behind it all; the keys alone, clear liquid
+            // glass over the window's ground
+            root.setBackgroundColor(Color.TRANSPARENT)
+            setContentView(root)
+            // the keys bend the table under them as it moves (a few times a second at most)
+            val again = Runnable { over?.let { org.photoall.film.ui.LiquidKeys.refresh(it) }; lastBend = android.os.SystemClock.uptimeMillis() }
+            table.onFrame = {
+                root.removeCallbacks(again)
+                if (table.animating) root.postDelayed(again, 120)
+                else if (android.os.SystemClock.uptimeMillis() - lastBend >= 48) again.run() else root.postDelayed(again, 48)
+            }
+        } else if (LightboxLook.capsule) {
             backdrop = LightboxLook.Backdrop(this, table)
             table.onFrame = { backdrop?.poke() }
             root.setBackgroundColor(Color.TRANSPARENT)
@@ -293,6 +313,25 @@ class LightboxActivity : Activity() {
         pendingMode = mode
         updateLamp()
         updateToolsForMode(mode)
+
+        // Illuminated light-table power-up choreography (GPU-only, one-shot).
+        if (savedInstanceState == null && android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            val ease = android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f)
+            topBar.alpha = 0f; topBar.translationY = -dp(12).toFloat()
+            topBar.animate().alpha(1f).translationY(0f).setDuration(230L).setInterpolator(ease).withLayer().start()
+
+            modeBar.alpha = 0f; modeBar.translationY = -dp(8).toFloat()
+            modeBar.animate().alpha(1f).translationY(0f).setStartDelay(30L).setDuration(230L).setInterpolator(ease).withLayer().start()
+
+            housing.alpha = 0.25f; housing.scaleX = 0.955f; housing.scaleY = 0.955f
+            housing.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(20L).setDuration(320L).setInterpolator(ease).withLayer().start()
+
+            shelfScroll.alpha = 0f; shelfScroll.translationX = dp(20).toFloat()
+            shelfScroll.animate().alpha(1f).translationX(0f).setStartDelay(85L).setDuration(260L).setInterpolator(ease).withLayer().start()
+
+            tools.alpha = 0f; tools.translationY = dp(20).toFloat()
+            tools.animate().alpha(1f).translationY(0f).setStartDelay(120L).setDuration(290L).setInterpolator(ease).withLayer().start()
+        }
     }
 
     private var pendingMode = LightTable.Mode.TABLE
@@ -332,10 +371,10 @@ class LightboxActivity : Activity() {
         housing.background = if (immersive) null else housingLook
         val classic = LightboxLook.capsule
         // 经典: the card 22 dp round, 6 dp out from a table 16 dp round (one centre for both)
-        val pad = if (immersive) 0 else if (classic) dp(LightboxLook.cardPadDp) else dp(7)
+        val pad = if (immersive || classicClear) 0 else if (classic) dp(LightboxLook.cardPadDp) else dp(7)
         housing.setPadding(pad, pad, pad, pad)
         housing.elevation = if (immersive || classic) 0f else dp(3).toFloat()
-        tableCorner = if (immersive) 0f else if (classic) LightboxLook.tableCornerDp * resources.displayMetrics.density else dp(10).toFloat()
+        tableCorner = if (immersive || classicClear) 0f else if (classic) LightboxLook.tableCornerDp * resources.displayMetrics.density else dp(10).toFloat()
         tableFrame.invalidateOutline()
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode = if (immersive) android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -359,8 +398,49 @@ class LightboxActivity : Activity() {
         val classic = LightboxLook.capsule
         fillBars(classic)
         dress()
+        over = null
         if (immersive) {
             root.addView(housing, LinearLayout.LayoutParams(-1, 0, 1f))
+            return
+        }
+        if (classicClear) {
+            // 经典: the table from edge to edge, no frame round it; the bars float over it, their
+            // keys clear liquid glass bending the photos under them (as the album's header)
+            topLine = null; bottomLine = null
+            val stage = FrameLayout(this)
+            stage.addView(housing, FrameLayout.LayoutParams(-1, -1))
+            val bars = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            if (!land) {
+                bars.addView(topBar, LinearLayout.LayoutParams(-1, dp(56)))
+                bars.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f))
+                bars.addView(modeBar, LinearLayout.LayoutParams(-1, -2))
+                bars.addView(tools, LinearLayout.LayoutParams(-1, -2))
+            } else {
+                topLine = LinearLayout(this).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(topBar, LinearLayout.LayoutParams(dp(300), dp(48)))
+                    addView(modeBar, LinearLayout.LayoutParams(0, -2, 1f))
+                }
+                bottomLine = LinearLayout(this).apply {
+                    gravity = Gravity.CENTER
+                    addView(tools, LinearLayout.LayoutParams(dp(400), -2))
+                }
+                bars.addView(topLine, LinearLayout.LayoutParams(-1, -2))
+                bars.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f))
+                bars.addView(bottomLine, LinearLayout.LayoutParams(-1, -2))
+                barsOut = true
+                barsLater(2000)
+            }
+            bars.setOnApplyWindowInsetsListener { v, insets ->
+                val b = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                v.setPadding(b.left, b.top, b.right, b.bottom)
+                insets
+            }
+            stage.addView(bars, FrameLayout.LayoutParams(-1, -1))
+            root.addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
+            over = bars
+            org.photoall.film.ui.LiquidKeys.sampleFrom(bars, housing, 0x52000000)
+            bars.requestApplyInsets()
             return
         }
         if (classic && !land) {
@@ -417,6 +497,12 @@ class LightboxActivity : Activity() {
     private var topLine: View? = null
     private lateinit var topMiddle: LinearLayout
     private var backdrop: LightboxLook.Backdrop? = null
+    /** 经典: the bars over the table (the keys bending it), and when it last was bent. */
+    private var over: LinearLayout? = null
+    private var lastBend = 0L
+
+    /** 经典 on the library's liquid glass: no frost (no blurred table, no glass card or capsule), the keys alone. */
+    private val classicClear get() = org.photoall.film.ui.Skin.kind == org.photoall.film.ui.Skin.CAMERA && org.photoall.film.ui.LiquidKeys.able
 
     /**
      * What goes in the mode bar. 经典: the modes up in the top bar's middle, the rolls (自选
@@ -597,8 +683,17 @@ class LightboxActivity : Activity() {
     }
 
     override fun onDestroy() {
+        generation++
+        if (::table.isInitialized) {
+            table.stop()
+            table.onFrame = null
+            table.frames.forEach { it.bitmap = null }
+            table.show(emptyList(), table.mode, null, null, false)
+        }
+        cache.evictAll()
+        probes.clear()
         loader.shutdownNow()
-        hiRes.close()
+        if (::hiRes.isInitialized) hiRes.close()
         super.onDestroy()
     }
 
@@ -622,6 +717,36 @@ class LightboxActivity : Activity() {
     private fun key(p: Photos.Photo) = "${p.uri}#${p.bytes}"
 
     private fun reload() {
+        val tk = tetherKind
+        if (tk != null) {
+            loader.later {
+                org.photoall.tether.develop.Library.load(this)
+                val entries = if (tk == org.photoall.tether.develop.Library.ORIGINAL)
+                    org.photoall.tether.develop.Library.originals()
+                else
+                    org.photoall.tether.develop.Library.prints()
+                val mapped = entries.map { e ->
+                    val desc = e.recipe?.let { r -> runCatching { org.photoall.tether.engine.Recipe.fromJson(r).summary() }.getOrDefault("") } ?: ""
+                    Photos.Photo(
+                        uri = android.net.Uri.parse(e.uri),
+                        name = e.name,
+                        width = e.width.coerceAtLeast(1),
+                        height = e.height.coerceAtLeast(1),
+                        taken = (if (e.shotTime > 0L) e.shotTime else e.time) / 1000L,
+                        bytes = e.id,
+                        favorite = false,
+                        description = desc,
+                    )
+                }
+                runOnUiThread {
+                    if (!isDestroyed) {
+                        tetherEntries = entries
+                        applyList(mapped)
+                    }
+                }
+            }
+            return
+        }
         loader.later {
             val list = Photos.filter(Photos.list(this, favoritesOnly), film, privateOnly)
             runOnUiThread { if (!isDestroyed) applyList(list) }
@@ -631,7 +756,17 @@ class LightboxActivity : Activity() {
     private fun applyList(list: List<Photos.Photo>) {
         photos = list
         val onTable = list.filter { it.name !in hiddenNames }
-        rolls = onTable.reversed().chunked(ROLL_LENGTH)
+        rolls = if (tetherKind != null && tetherEntries.any { it.rollId.isNotEmpty() }) {
+            val byUri = tetherEntries.associateBy { it.uri }
+            val grouped = linkedMapOf<String, MutableList<Photos.Photo>>()
+            for (p in onTable.reversed()) {
+                val k = byUri[p.uri.toString()]?.rollId?.ifEmpty { "default" } ?: "default"
+                grouped.getOrPut(k) { mutableListOf() }.add(p)
+            }
+            grouped.values.toList()
+        } else {
+            onTable.reversed().chunked(ROLL_LENGTH)
+        }
         empty.visibility = if (onTable.isEmpty()) View.VISIBLE else View.GONE
         empty.text = if (list.isEmpty()) "这个筛选下没有照片"
             else if (onTable.isEmpty()) "照片都清理出观片台了：设置 ›「已清理」可以放回" else ""
@@ -671,28 +806,22 @@ class LightboxActivity : Activity() {
             org.photoall.film.ui.Coach.Step(title, body, target, waitFor, gesture, button, null, waitFor != null, pad,
                 onEnter, onLeave, null, if (waitFor != null) 700L else 320L, place)
         val steps = listOf(
-            step("一卷底片，摆上灯箱",
-                "每一卷照片都排在这张台面上，像冲好的底片铺在灯箱上。",
-                button = "开始"),
-            step("开灯",
-                "点右上角的灯，灯箱亮起来，底片透出颜色；再点一次关灯。",
-                target = { lampButton.takeIf { it.isShown } }, waitFor = "lamp", gesture = org.photoall.film.ui.Coach.Gesture.TAP, pad = 2f),
-            step("手势",
-                "单击照片　选中，再点一次看大图\n" +
-                "双击照片　收藏\n" +
-                "双击空白　沉浸，只剩灯箱；再双击退出\n" +
-                "长按　　　拿起放大镜\n" +
-                "拖动　　　摆片；空白处拖动移动台面\n" +
-                "双指　　　缩放台面；按住一张捏合，只改这张\n" +
-                "横过来　　角落浮起扇形，点它换横屏",
-                button = "记住了"),
-            step("放大镜",
-                "打开放大镜，拖到哪里，就看哪里的细节；双指捏合改倍数。",
+            step(
+                "开关灯箱",
+                "轻点右上角灯泡切换光源。",
+                target = { lampButton.takeIf { it.isShown } }, waitFor = "lamp", gesture = org.photoall.film.ui.Coach.Gesture.TAP, pad = 2f,
+            ),
+            step(
+                "放大镜",
+                "拖动 1:1 检视颗粒，双指调倍率。",
                 target = { loupe.view.takeIf { it.isShown } }, waitFor = "loupe", gesture = org.photoall.film.ui.Coach.Gesture.TAP, pad = 2f,
-                onLeave = { if (table.loupeLocked) toggleLoupe() }),
-            step("联排",
-                "换到联排，底片排成一条，上下滑动翻看，也能自动播放。",
-                target = { modes.takeIf { it.isShown } }, waitFor = "mode", gesture = org.photoall.film.ui.Coach.Gesture.TAP, pad = 4f),
+                onLeave = { if (table.loupeLocked) toggleLoupe() },
+            ),
+            step(
+                "联排与台面",
+                "自由摆片挑片，或切联排自动放映。",
+                target = { modes.takeIf { it.isShown } }, waitFor = "mode", gesture = org.photoall.film.ui.Coach.Gesture.TAP, pad = 4f,
+            ),
         )
         val c = org.photoall.film.ui.Coach(this, steps, onAdvance = { haptics.play(org.photoall.film.ui.Haptics.Event.SEGMENT) }) { _ ->
             coach = null
@@ -726,7 +855,7 @@ class LightboxActivity : Activity() {
                 val view = layoutPrefs.getString(viewKey(roll.first().name), null)
                     ?.split(',')?.mapNotNull { it.toFloatOrNull() }?.takeIf { it.size == 3 }?.toFloatArray()
                 val current = frames.lastOrNull()
-                table.show(frames, pendingMode, current, view, intro)
+                table.show(frames, pendingMode, current, view, intro, waitForPictures = intro)
                 table.setStowed(layoutPrefs.getBoolean(stowKey(), false))
                 showStowHint()
                 updateToolsForMode(pendingMode)
@@ -754,13 +883,50 @@ class LightboxActivity : Activity() {
     private fun loadBitmaps(frames: List<LightTable.Frame>, gen: Int) {
         val long = (resources.displayMetrics.widthPixels * 1.25f).toInt().coerceIn(720, 1600)
         val centre = frames.lastIndex
-        for (f in frames.sortedBy { abs(frames.indexOf(it) - centre) }) {
+        val order = frames.sortedBy { abs(frames.indexOf(it) - centre) }
+        // First the system's small thumbnails, every frame's (a few ms each): the pieces are dealt
+        // once they are all in (1.5 s at most), each with its picture, in one go. The sharp
+        // pictures follow. Dealt while the large ones still decoded, the pieces flew in blank and
+        // the table stalled as each big picture arrived: they landed in batches.
+        val missing = order.filter { it.bitmap == null }
+        var wanted = missing.size
+        if (wanted == 0) table.startIntro()
+        else table.postDelayed({ if (gen == generation) table.startIntro() }, 1500)
+        val thumbs = Executors.newFixedThreadPool(4)
+        for (f in missing) thumbs.execute {
+            if (gen != generation) return@execute
+            val k = key(f.photo)
+            val small = cache.get(k) ?: runCatching {
+                contentResolver.loadThumbnail(f.photo.uri, android.util.Size(480, 480), null).let { b ->
+                    // the glass reads the table in software: no hardware bitmaps on it
+                    if (classicClear && b.config == Bitmap.Config.HARDWARE) b.copy(Bitmap.Config.ARGB_8888, false) else b
+                }
+            }.getOrNull()
+            runOnUiThread {
+                if (gen != generation) return@runOnUiThread
+                if (small != null && f.bitmap == null) f.bitmap = small
+                if (--wanted == 0) table.startIntro()
+                table.refresh()
+            }
+        }
+        thumbs.shutdown()
+        for (f in order) {
             if (f.bitmap != null) continue
             loader.later {
-                if (gen != generation) return@later
+                // the sharp pictures after the deal: each one's arrival is a big upload that stalls a frame
+                while (table.animating && gen == generation && !isFinishing && !isDestroyed) {
+                    try {
+                        Thread.sleep(40)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return@later
+                    }
+                }
+                if (gen != generation || isFinishing || isDestroyed) return@later
                 val k = key(f.photo)
                 val bmp = cache.get(k) ?: runCatching {
                     android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(contentResolver, f.photo.uri)) { d, info, _ ->
+                        if (classicClear) d.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
                         val s = minOf(1f, long.toFloat() / maxOf(info.size.width, info.size.height))
                         d.setTargetSize(maxOf(1, (info.size.width * s).toInt()), maxOf(1, (info.size.height * s).toInt()))
                     }
@@ -988,11 +1154,22 @@ class LightboxActivity : Activity() {
         val index = photos.indexOfFirst { it.uri == f.photo.uri }
         if (index < 0) return
         table.stop()
-        startActivity(Intent(this, ViewerActivity::class.java)
-            .putExtra(ViewerActivity.INDEX, index)
-            .putExtra(ViewerActivity.FAVORITES, favoritesOnly)
-            .putExtra(ViewerActivity.FILM, film)
-            .putExtra(ViewerActivity.PRIVATE, privateOnly))
+        val tk = tetherKind
+        if (tk != null) {
+            val te = tetherEntries.firstOrNull { it.uri == f.photo.uri.toString() }
+            if (te != null) {
+                ViewerActivity.openTether(this, te.id, tk)
+                return
+            }
+        }
+        org.photoall.film.ui.PageMotion.start(
+            this,
+            Intent(this, ViewerActivity::class.java)
+                .putExtra(ViewerActivity.INDEX, index)
+                .putExtra(ViewerActivity.FAVORITES, favoritesOnly)
+                .putExtra(ViewerActivity.FILM, film)
+                .putExtra(ViewerActivity.PRIVATE, privateOnly),
+        )
     }
 
     // ===== settings ==========================================================================
@@ -1021,7 +1198,7 @@ class LightboxActivity : Activity() {
             body.addView(content, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
             target = content
         }
-        fun slider(label: String, min: Float, max: Float, value: Float, format: (Float) -> String, onChange: (Float) -> Unit) {
+        fun slider(label: String, min: Float, max: Float, value: Float, format: (Float) -> String, default: Float, onChange: (Float) -> Unit) {
             val readout = TextView(this).apply { textSize = 13f; setTextColor(Style.TEXT_2); Style.numeric(this); text = format(value) }
             target.addView(LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
@@ -1032,6 +1209,12 @@ class LightboxActivity : Activity() {
                 this.max = 1000
                 progress = (((value - min) / (max - min)) * 1000).roundToInt()
                 this.onChange = { p -> val v = min + (max - min) * p / 1000f; readout.text = format(v); onChange(v) }
+                // a double tap: this one back to its default
+                onDoubleTap = {
+                    progress = (((default - min) / (max - min)) * 1000).roundToInt()
+                    readout.text = format(default)
+                    onChange(default)
+                }
             }, LinearLayout.LayoutParams(-1, -2))
         }
 
@@ -1109,7 +1292,7 @@ class LightboxActivity : Activity() {
         pick(table.offColor, isCustom)
 
         section("背光")
-        slider("背光亮度", 40f, 160f, table.brightness.toFloat(), { "${it.roundToInt()}%" }) { v ->
+        slider("背光亮度", 40f, 160f, table.brightness.toFloat(), { "${it.roundToInt()}%" }, 100f) { v ->
             table.brightness = v.roundToInt(); prefs.edit().putInt("brightness", table.brightness).apply()
         }
 
@@ -1152,10 +1335,10 @@ class LightboxActivity : Activity() {
         }, LinearLayout.LayoutParams(-2, dp(40)).apply { topMargin = dp(6) })
 
         section("放大镜")
-        slider("镜片大小", 0.12f, 0.45f, table.lensSize, { "${(it * 200).roundToInt()}%" }) { v ->
+        slider("镜片大小", 0.12f, 0.45f, table.lensSize, { "${(it * 200).roundToInt()}%" }, 0.35f) { v ->
             table.lensSize = v; prefs.edit().putFloat("lens_size", v).apply()
         }
-        slider("倍率", 1.5f, 8f, table.magnification, { "%.1f×".format(it) }) { v ->
+        slider("倍率", 1.5f, 8f, table.magnification, { "%.1f×".format(it) }, 3f) { v ->
             table.magnification = v; table.refresh(); prefs.edit().putFloat("magnification", v).apply()
         }
 
@@ -1165,7 +1348,7 @@ class LightboxActivity : Activity() {
             select(if (table.stripHorizontal) 1 else 0, animate = false)
             onPick = { i -> table.stripHorizontal = i == 1; prefs.edit().putBoolean("strip_horizontal", i == 1).apply() }
         }, LinearLayout.LayoutParams(-1, dp(36)).apply { topMargin = dp(8); bottomMargin = dp(4) })
-        slider("每张停留", 2f, 15f, table.secondsPerFrame, { "%.1f 秒".format(it) }) { v ->
+        slider("每张停留", 2f, 15f, table.secondsPerFrame, { "%.1f 秒".format(it) }, 6f) { v ->
             table.secondsPerFrame = v; prefs.edit().putFloat("seconds", v).apply()
         }
         target.addView(TextView(this).apply {
@@ -1190,7 +1373,8 @@ class LightboxActivity : Activity() {
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
 
         val scroll = android.widget.ScrollView(this).apply { addView(body) }
-        sheet = Sheet(this, "观片台设置", scroll, fixedHeight = 0.72f)
+        sheet = Sheet(this, "观片台设置", scroll, fixedHeight = 0.72f,
+            tint = if (Style.palette.light) 0xd2f4f4f7.toInt() else 0xc8121216.toInt())
         sheet.show()
     }
 

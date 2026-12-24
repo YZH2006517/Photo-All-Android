@@ -240,14 +240,17 @@ bool ljpeg_decode(const uint8_t *p, size_t n, std::vector<uint16_t> &out, int &c
     error = "lossless JPEG: no SOI";
     return false;
   }
-  while(pos + 4 <= n)
+  while(pos + 2 <= n)
   {
     if(p[pos] != 0xFF) { pos++; continue; }
     const uint8_t marker = p[pos + 1];
     if(marker == 0xFF) { pos++; continue; }
+    // Standalone markers carry no 2-byte length field (SOI, EOI, RST0..7, TEM, stuffed 0x00)
+    if(marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD9)) { pos += 2; continue; }
+    if(pos + 4 > n) break;
     const size_t len = (size_t(p[pos + 2]) << 8) | p[pos + 3];
     const uint8_t *s = p + pos + 4;
-    if(pos + 2 + len > n) break;
+    if(len < 2 || pos + 2 + len > n) break;
     if(marker == 0xC3)
     {
       precision = s[0];
@@ -445,14 +448,27 @@ bool parse_dng_tiff(const uint8_t *data, size_t size, RawImage &out, std::string
 
 } // namespace
 
-bool parse_dng(const uint8_t *data, size_t size, RawImage &out, std::string &error, const float *neutral_override)
+bool parse_dng(const uint8_t *data, size_t size, RawImage &out, std::string &error, const float *neutral_override,
+               int long_edge)
 {
   if(parse_dng_tiff(data, size, out, error, neutral_override)) return true;
-  if(is_dng(data, size)) return false;
-  // not a DNG: a camera's own RAW (NEF, CR2/CR3, ARW, RAF, ORF, RW2 ...), through LibRaw
+  const bool dng_file = is_dng(data, size);
+  const std::string dng_error = error;
+  // Not a DNG, or a DNG variant our minimal parser could not unpack (e.g. OPPO lossless/lossy
+  // JPEG DNGs): fall back to LibRaw, preserving the original DNG diagnostic error if LibRaw
+  // also rejects it (so linear/JXL DNG notices stay intact).
   std::string raw_error;
-  if(parse_camera_raw(data, size, out, raw_error)) { error.clear(); return true; }
-  error = raw_error;
+  if(parse_camera_raw(data, size, out, raw_error, long_edge))
+  {
+    if(neutral_override && neutral_override[0] > 0.0f && neutral_override[1] > 0.0f && neutral_override[2] > 0.0f)
+    {
+      const double inv_min = std::min({1.0 / neutral_override[0], 1.0 / neutral_override[1], 1.0 / neutral_override[2]});
+      for(int c = 0; c < 3; c++) out.wb[c] = static_cast<float>((1.0 / neutral_override[c]) / inv_min);
+    }
+    error.clear();
+    return true;
+  }
+  error = dng_file ? dng_error : raw_error;
   return false;
 }
 

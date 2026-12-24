@@ -27,11 +27,25 @@ object FilmLabel {
     class Look(val base: Int, val band: Int, val ink: Int, val maker: String, val title: String, val iso: String)
 
     private val face: Typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+    private val customLooks = java.util.concurrent.ConcurrentHashMap<String, Look>()
 
-    fun pretty(name: String) = name.replace(Regex("""\s*(push|pull)\s*\d+""", RegexOption.IGNORE_CASE), "").trim()
-        .split(' ').joinToString(" ") { it.replaceFirstChar(Char::uppercase) }
+    /** Registers a bespoke cartridge label (e.g. Darkroom Archive legendary stocks) for 3D sprites & viewer. */
+    fun register(key: String, look: Look) {
+        customLooks[key] = look
+        flats.remove(key)
+    }
+
+    fun pretty(name: String) = customLooks[name]?.let { "${it.maker} ${it.title}" }
+        ?: org.photoall.film.settings.FilmLab.of(name)?.let { "${it.name} ${it.iso}" }
+        ?: name.replace(Regex("""\s*(push|pull)\s*\d+""", RegexOption.IGNORE_CASE), "").trim()
+            .split(' ').joinToString(" ") { it.replaceFirstChar(Char::uppercase) }
 
     fun of(name: String): Look {
+        customLooks[name]?.let { return it }
+        // Darkroom Archive legendary film: its own label
+        org.photoall.film.settings.FilmLab.of(name)?.let { f ->
+            return Look(f.colour, f.band, f.ink, "PHOTO ALL", f.name, f.iso.toString())
+        }
         val n = name.lowercase().replace(Regex("""\s*(push|pull)\s*\d+"""), "").trim()
         val iso = Regex("\\d{2,4}").findAll(n).lastOrNull()?.value ?: ""
         val maker = n.substringBefore(' ').uppercase()
@@ -86,6 +100,8 @@ object FilmLabel {
         // the maker's name runs round the band
         p.color = if (Color.luminance(look.band) > 0.5f) 0xff161616.toInt() else 0xfff4f1e8.toInt()
         p.textSize = BH * 0.085f
+        // a long name (PHOTO ALL) smaller, so the three never run into each other
+        p.measureText(look.maker).let { w -> if (w > BW * 0.3f) p.textSize *= BW * 0.3f / w }
         for (x in listOf(mid - BW * 0.36f, mid, mid + BW * 0.36f)) c.drawText(look.maker, x, BH * 0.125f, p)
         p.color = look.ink
         p.textSize = BH * 0.17f

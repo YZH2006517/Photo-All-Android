@@ -28,6 +28,9 @@ class CompareView(context: Context) : View(context) {
     var split = 0.5f
         private set
     var labelFace: Typeface = Style.medium
+    /** The words over each side (before / after). */
+    var leftLabel = "原图"
+    var rightLabel = "冲洗后"
     var busy = false
         set(v) { field = v; invalidate() }
     /** The zoom changed (1 = the whole picture). */
@@ -170,8 +173,8 @@ class CompareView(context: Context) : View(context) {
         }
         // labels, and the zoom when there is one
         text.textSize = 11 * d; text.typeface = labelFace
-        label(c, "原图", frame.left + 8 * d, frame.top + 8 * d, left = true, show = split > 0.12f)
-        label(c, if (busy) "冲洗中…" else "冲洗后", frame.right - 8 * d, frame.top + 8 * d, left = false, show = split < 0.88f)
+        label(c, leftLabel, frame.left + 8 * d, frame.top + 8 * d, left = true, show = split > 0.12f)
+        label(c, if (busy) "冲洗中…" else rightLabel, frame.right - 8 * d, frame.top + 8 * d, left = false, show = split < 0.88f)
         if (zoom > 1.05f) label(c, "%.1f×".format(zoom), frame.right - 8 * d, frame.bottom - 28 * d, left = false, show = true)
     }
 

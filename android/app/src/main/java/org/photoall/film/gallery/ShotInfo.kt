@@ -55,23 +55,51 @@ data class ShotInfo(
             java.io.RandomAccessFile(path, "r").use { file ->
                 val head = ByteArray(minOf(file.length(), 1L shl 20).toInt())
                 file.readFully(head)
-                val tags = TiffTags(head)
-                ShotInfo(
-                    exposureNs = tags.rational(0x829A)?.let { (it * 1e9).roundToLong() },
-                    iso = tags.int(0x8827),
-                    fNumber = tags.rational(0x829D),
-                    focalMm = tags.rational(0x920A),
-                    focal35 = tags.int(0xA405),
-                    make = tags.ascii(0x010F),
-                    model = tags.ascii(0x0110),
-                    takenMs = tags.ascii(0x9003)?.let { runCatching { exifDate().parse(it)?.time }.getOrNull() },
-                )
+                fromTiff(head)
             }
         }.getOrNull()
+
+        private fun fromTiff(head: ByteArray): ShotInfo {
+            val tags = TiffTags(head)
+            return ShotInfo(
+                exposureNs = tags.rational(0x829A)?.let { (it * 1e9).roundToLong() },
+                iso = tags.int(0x8827),
+                fNumber = tags.rational(0x829D),
+                focalMm = tags.rational(0x920A),
+                focal35 = tags.int(0xA405),
+                make = tags.ascii(0x010F),
+                model = tags.ascii(0x0110),
+                takenMs = tags.ascii(0x9003)?.let { runCatching { exifDate().parse(it)?.time }.getOrNull() },
+            )
+        }
+
         fun fromStream(input: InputStream): ShotInfo? = runCatching { from(ExifInterface(input)) }.getOrNull()
 
         fun read(context: Context, uri: Uri): ShotInfo? =
-            runCatching { context.contentResolver.openInputStream(uri)?.use { fromStream(it) } }.getOrNull()
+            runCatching { context.contentResolver.openInputStream(uri)?.use { fromStream(it) } }.getOrNull().let { seen ->
+                // an imported phone DNG: what ExifInterface misses in it is in its IFD 0 (see [fromDng])
+                if (seen?.takenMs != null && seen.exposureNs != null) seen
+                else runCatching { context.contentResolver.openInputStream(uri)?.use { input -> tiffHead(input)?.let(::fromTiff) } }.getOrNull()?.let { t ->
+                    ShotInfo(seen?.exposureNs ?: t.exposureNs, seen?.iso ?: t.iso, seen?.fNumber ?: t.fNumber, seen?.focalMm ?: t.focalMm,
+                        seen?.focal35 ?: t.focal35, seen?.make ?: t.make, seen?.model ?: t.model, seen?.takenMs ?: t.takenMs)
+                } ?: seen
+            }
+
+        /** The first megabyte of a TIFF-built file (DNG, most RAWs); null for anything else. */
+        private fun tiffHead(input: InputStream): ByteArray? {
+            val head = ByteArray(1 shl 20)
+            var n = 0
+            while (n < head.size) {
+                val got = input.read(head, n, head.size - n); if (got < 0) break
+                n += got
+                if (n >= 4) {
+                    val little = head[0].toInt() == 'I'.code && head[1].toInt() == 'I'.code && head[2].toInt() == 42
+                    val big = head[0].toInt() == 'M'.code && head[1].toInt() == 'M'.code && head[3].toInt() == 42
+                    if (!little && !big) return null
+                }
+            }
+            return if (n > 8) head.copyOf(n) else null
+        }
 
         private fun exifDate() = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US)
     }

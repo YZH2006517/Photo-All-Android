@@ -35,10 +35,10 @@ class ShelfActivity : Activity() {
             addJavascriptInterface(object {
                 @JavascriptInterface fun items(): String = items
                 @JavascriptInterface fun inspect(name: String) = runOnUiThread {
-                    startActivity(Intent(this@ShelfActivity, Cartridge3DActivity::class.java).putExtra(Cartridge3DActivity.EXTRA_FILM, name))
+                    PageMotion.start(this@ShelfActivity, Intent(this@ShelfActivity, Cartridge3DActivity::class.java).putExtra(Cartridge3DActivity.EXTRA_FILM, name))
                 }
                 @JavascriptInterface fun inspectPaper(name: String) = runOnUiThread {
-                    startActivity(Intent(this@ShelfActivity, Cartridge3DActivity::class.java).putExtra(Cartridge3DActivity.EXTRA_PAPER, name))
+                    PageMotion.start(this@ShelfActivity, Intent(this@ShelfActivity, Cartridge3DActivity::class.java).putExtra(Cartridge3DActivity.EXTRA_PAPER, name))
                 }
             }, "AndroidShelf")
             loadUrl("file:///android_asset/cartridge3d/shelf.html")

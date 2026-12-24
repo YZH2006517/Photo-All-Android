@@ -23,6 +23,9 @@ bool parse_lut(const uint8_t *data, size_t size, Lut &out, std::string &error);
 
 enum class ColourSpace { Srgb, DisplayP3, LinearRec2020 };
 
+// What a deep develop is written in (DevelopOptions::deep).
+enum class DeepSpace { Srgb, DisplayP3, AdobeRgb };
+
 struct SourceImage
 {
   int width = 0, height = 0;
@@ -63,6 +66,11 @@ struct DevelopOptions
   float exposure_ev = 0.0f;   // camera exposure compensation, applied in linear light
   uint32_t seed = 1;          // grain and glare seed; keep it to redevelop identically
   ColourSpace output = ColourSpace::Srgb;
+  // 16 bits a channel in `deep_space` as well (DevelopResult::rgb16, with rgba8 the same
+  // picture rounded to 8): for files that keep the develop's own precision. `output` is
+  // ignored, the look is the sRGB develop's.
+  bool deep = false;
+  DeepSpace deep_space = DeepSpace::Srgb;
   // Raw sources only: when > 0, scale exposure so the raw's centre-weighted
   // log-average luminance equals this (linear, the viewfinder's measured key),
   // making the develop start from the same brightness the preview showed.
@@ -103,6 +111,7 @@ struct DevelopResult
 {
   int width = 0, height = 0;
   std::vector<uint8_t> rgba8;
+  std::vector<uint16_t> rgb16;    // a deep develop: 3 channels, else empty
   double gpu_ms = 0.0;            // 0 when the queue has no timestamps
   std::string gpu_breakdown;      // the slowest kernels, "name ms" each
   uint64_t peak_image_bytes = 0;  // GPU images alive at once for this frame

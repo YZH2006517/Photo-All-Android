@@ -148,9 +148,11 @@ class CurveView(context: Context, private val look: Look, private val onChange: 
     override fun onDraw(c: Canvas) {
         val pad = 12 * d
         box.set(pad, pad, width - pad, height - pad)
-        // the frame and its quarters
-        p.style = Paint.Style.FILL; p.color = Style.SURFACE
-        c.drawRoundRect(box.left - 6 * d, box.top - 6 * d, box.right + 6 * d, box.bottom + 6 * d, 12 * d, 12 * d, p)
+        // the frame (经典: the glass round the view is its frame) and its quarters
+        if (!Style.glass) {
+            p.style = Paint.Style.FILL; p.color = Style.SURFACE
+            c.drawRoundRect(box.left - 6 * d, box.top - 6 * d, box.right + 6 * d, box.bottom + 6 * d, 12 * d, 12 * d, p)
+        }
         histogram?.let { h ->
             val top = h.maxOrNull()?.takeIf { it > 0 } ?: 1
             path.reset(); path.moveTo(box.left, box.bottom)
@@ -188,7 +190,7 @@ class CurveView(context: Context, private val look: Look, private val onChange: 
         if (held >= 0) {
             val label = if (leaving) "松手删除这个点" else
                 "输入 ${(pts[2 * held] * 255).roundToInt()}  →  输出 ${(pts[2 * held + 1] * 255).roundToInt()}"
-            p.textSize = 11 * d; p.typeface = Style.medium; p.color = Style.TEXT_2; p.textAlign = Paint.Align.LEFT
+            p.textSize = 11 * d; p.typeface = Style.medium; p.color = if (Style.glass) Style.TEXT else Style.TEXT_2; p.textAlign = Paint.Align.LEFT
             p.fontFeatureSettings = "tnum"
             c.drawText(label, box.left + 8 * d, box.top + 16 * d, p)
         }
@@ -266,7 +268,7 @@ class LineSlider(context: Context, var label: String, var min: Float = -100f, va
     }
 
     override fun onDraw(c: Canvas) {
-        p.textSize = 12 * d; p.typeface = Style.regular; p.color = Style.TEXT_2; p.textAlign = Paint.Align.LEFT
+        p.textSize = 12 * d; p.typeface = Style.regular; p.color = if (Style.glass) Style.TEXT else Style.TEXT_2; p.textAlign = Paint.Align.LEFT
         c.drawText(label, left, 15 * d, p)
         p.textAlign = Paint.Align.RIGHT; p.typeface = Style.medium; p.fontFeatureSettings = "tnum"
         p.color = if (value != rest) Style.ACCENT else Style.TEXT_3

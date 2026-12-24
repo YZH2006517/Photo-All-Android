@@ -8,6 +8,8 @@ import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
+import android.view.HapticFeedbackConstants
 import android.view.View
 
 /**
@@ -136,4 +138,73 @@ class Haptics(private val view: View, private val level: () -> Int) {
                 AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION).build())
         }
     }
+
+    companion object {
+        fun tick(view: View) {
+            runCatching { feedback(view, HapticFeedbackConstants.CLOCK_TICK) }
+        }
+
+        @Volatile private var plain: Boolean? = null
+        private var lastPlain = 0L
+
+        private fun motor(context: Context): Vibrator? {
+            val v = if (Build.VERSION.SDK_INT >= 31)
+                context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+            else @Suppress("DEPRECATION") context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            return v?.takeIf { it.hasVibrator() }
+        }
+
+        /**
+         * A motor that says outright it has none of the predefined effects (a RedMagic: its
+         * list is empty). The view's haptic constants are all dropped there; only such a
+         * motor is played the other way, so phones that work keep their own feel.
+         */
+        private fun plainMotor(context: Context): Boolean = plain ?: run {
+            val v = motor(context)
+            val r = v != null && Build.VERSION.SDK_INT >= 30 &&
+                v.areEffectsSupported(VibrationEffect.EFFECT_TICK, VibrationEffect.EFFECT_CLICK)
+                    .all { it == Vibrator.VIBRATION_EFFECT_SUPPORT_NO }
+            plain = r
+            r
+        }
+
+        /**
+         * The view's haptic feedback; on a [plainMotor] the predefined TICK or CLICK instead,
+         * which the framework plays with its own waveform, still only while the system's
+         * touch vibration is on.
+         */
+        fun feedback(view: View, constant: Int): Boolean {
+            val context = view.context
+            if (!plainMotor(context)) return view.performHapticFeedback(constant)
+            if (Settings.System.getInt(context.contentResolver, Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) == 0) return false
+            val strong = constant == HapticFeedbackConstants.LONG_PRESS ||
+                (Build.VERSION.SDK_INT >= 30 && (constant == HapticFeedbackConstants.CONFIRM || constant == HapticFeedbackConstants.REJECT))
+            if (!strong) {
+                // a fast drag must not run together into a buzz
+                val now = SystemClock.uptimeMillis()
+                if (now - lastPlain < 70) return false
+                lastPlain = now
+            }
+            val v = motor(context) ?: return false
+            val effect = VibrationEffect.createPredefined(if (strong) VibrationEffect.EFFECT_CLICK else VibrationEffect.EFFECT_TICK)
+            return runCatching {
+                if (Build.VERSION.SDK_INT >= 33)
+                    v.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH))
+                else @Suppress("DEPRECATION") v.vibrate(effect,
+                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION).build())
+                true
+            }.getOrDefault(false)
+        }
+
+        fun confirm(view: View) {
+            runCatching {
+                val code = if (Build.VERSION.SDK_INT >= 30) android.view.HapticFeedbackConstants.CONFIRM
+                else android.view.HapticFeedbackConstants.KEYBOARD_TAP
+                feedback(view, code)
+            }
+        }
+    }
 }
+
+/** [Haptics.feedback] for this view: the system's haptic constant, played where the motor can. */
+fun View.hapticFeedback(constant: Int): Boolean = Haptics.feedback(this, constant)

@@ -1,0 +1,32 @@
+PHOTO FRAME STUDIO · Artist Editions
+
+Photo All by YZH2006517
+https://github.com/YZH2006517
+Based on the iOS frame renderer and original 135 cartridge model, extracted and adapted
+for an independent editor. Original license: see Photo-All-LICENSE.txt.
+Project-specific changes: authored borders, photo import and print path, editing controls,
+film metadata handling and visual checks. No affiliation with any artist or estate.
+
+Bundled example photo: Luca Bravo / Unsplash
+https://images.unsplash.com/photo-1470770841072-f978cf4d019e
+https://unsplash.com/license
+Only a sample for the editor. No user photos or metadata are included in the distribution.
+
+Third-party resources: see THREE-LICENSE.txt, DejaVu-LICENSE.txt,
+and TeX-Gyre-GUST-FONT-LICENSE.txt.
+
+Photographed substrate maps (Unsplash License: https://unsplash.com/license).
+Used in the print renderer to derive paper height, colour absorption and relief;
+the stock labels describe print treatments, not authenticated fibre composition.
+Kiwihug — Paper-recycled.jpg, Paper-washi.jpg and Paper-weave.jpg
+https://unsplash.com/photos/plain-beige-cardboard-or-recycled-paper-texture-qv05FvdE26k
+https://unsplash.com/photos/a-blank-beige-paper-texture-is-shown--PdALMIUYNA
+https://unsplash.com/photos/plain-white-woven-textile-texture-MS9Tnh3if1o
+Olga Thelavart — Paper-ivory.jpg
+https://unsplash.com/photos/white-printer-paper-on-white-surface-HZm2XR0whdw
+
+Source Han Serif CN Medium (unmodified regional subset), Adobe.
+https://github.com/adobe-fonts/source-han-serif/blob/release/SubsetOTF/CN/SourceHanSerifCN-Medium.otf
+SIL OFL v1.1 — see Serif-OFL.txt. SHA256 f7906890686d17e122980efd2d6097d1caefed76312994baeaf220819e818f3a
+All other unbundled faces are requested from the device at runtime.
+Museum images are references only. No museum artwork, signature or facsimile included.

@@ -27,6 +27,16 @@ class PreviewMeter : ImageAnalysis.Analyzer {
         private set
     @Volatile var onHighlights: (Float) -> Unit = {}
 
+    /**
+     * The RAW develop's own meter on the viewfinder: the centre-weighted (Gaussian, sigma 0.2
+     * of the long edge) arithmetic mean of linear luminance, as raw_center_mean reads the
+     * DNG; of the frame as the sensor gave it ([gain] left out). The develop scales the
+     * RAW so this lands on 0.184 (lifting only); the viewfinder does the same with it.
+     */
+    @Volatile var mean = 0f
+        private set
+    @Volatile var onMean: (Float) -> Unit = {}
+
     /** Live histogram of what the viewfinder shows: 64 bins each of R, G, B, luma. */
     class Histogram(val r: IntArray, val g: IntArray, val b: IntArray, val luma: IntArray)
     @Volatile var onHistogram: ((Histogram) -> Unit)? = null
@@ -52,14 +62,30 @@ class PreviewMeter : ImageAnalysis.Analyzer {
      */
     @Volatile var gain = 1f
         set(value) {
+            if (field == value) return
             field = value
-            shownTable = IntArray(256) { i ->
-                val l = (linear[i] * value).coerceIn(0f, 1f)
-                val e = if (l <= 0.0031308f) 12.92f * l else 1.055f * l.pow(1f / 2.4f) - 0.055f
-                (e * 255f + 0.5f).toInt().coerceIn(0, 255)
-            }
+            rebuildShownTable()
         }
-    private var shownTable = IntArray(256) { it }
+
+    /** Total display-exposure multiplier matching FilmViewfinder (develop/gain * 2^filmEv * 2^exposure). */
+    @Volatile var displayGain = 1f
+        set(value) {
+            val clamped = value.coerceIn(1f / 16f, 16f)
+            if (kotlin.math.abs(field - clamped) < 0.01f) return
+            field = clamped
+            rebuildShownTable()
+        }
+
+    private fun rebuildShownTable() {
+        val eff = (if (displayGain > 0f) displayGain else gain).coerceIn(1f / 16f, 16f)
+        shownTable = IntArray(256) { i ->
+            val l = (linear[i] * eff).coerceIn(0f, 1f)
+            val e = if (l <= 0.0031308f) 12.92f * l else 1.055f * l.pow(1f / 2.4f) - 0.055f
+            (e * 255f + 0.5f).toInt().coerceIn(0, 255)
+        }
+    }
+
+    @Volatile private var shownTable = IntArray(256) { it }
 
     override fun analyze(image: ImageProxy) {
         image.use {
@@ -101,6 +127,9 @@ class PreviewMeter : ImageAnalysis.Analyzer {
         val rows = 96
         var logSum = 0.0
         var weightSum = 0.0
+        var meanSum = 0.0
+        var meanWeights = 0.0
+        val longest = maxOf(width, height).toDouble()
         var clipped = 0
         val wantHistogram = onHistogram != null
         val brightest = IntArray(256) // the largest channel per sample
@@ -123,6 +152,11 @@ class PreviewMeter : ImageAnalysis.Analyzer {
                 val w = 1.0 + 3.0 * exp(-(dx * dx + dy * dy) / (2 * 0.18 * 0.18))
                 logSum += w * ln(luminance + 1e-4)
                 weightSum += w
+                // raw_center_mean's weights: the long edge spans [-0.5, 0.5]
+                val ex = dx * width / longest; val ey = dy * height / longest
+                val wm = exp(-(ex * ex + ey * ey) / (2 * 0.2 * 0.2))
+                meanSum += wm * (luminance / g)
+                meanWeights += wm
                 if (wantHistogram) {
                     // Through the film LUT, trilinear like the GPU: nearest grid points would
                     // leave only ~33 output levels and comb the 64-bin histogram.
@@ -137,6 +171,8 @@ class PreviewMeter : ImageAnalysis.Analyzer {
             }
         }
         key = (exp(logSum / weightSum) - 1e-4).toFloat()
+        mean = if (meanWeights > 0) (meanSum / meanWeights).toFloat() else 0f
+        onMean(mean)
         val samples = columns * rows
         var above = 0
         var level = 255

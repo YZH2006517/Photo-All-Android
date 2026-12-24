@@ -16,9 +16,8 @@ import org.photoall.film.ui.Style
 
 /**
  * 日志 (the last entry of the settings): this phone's diagnostics and the errors the app
- * handled lately, shown in full so the user sees exactly what they pass on, with one button
- * to copy it (sending straight to the report cloud function is off for now: it failed).
- * No photos and no account data are in it.
+ * handled lately, shown in full with one button to copy locally.
+ * No photos, no cloud upload, and no account data are in it.
  */
 class LogActivity : Activity() {
     private fun dp(v: Int) = Style.dp(this, v.toFloat())
@@ -71,7 +70,7 @@ class LogActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(4), dp(16), dp(24))
             addView(TextView(this@LogActivity).apply {
-                text = "遇到问题时，复制这份日志发给开发者：里面只有机型、系统、相机能力、拍摄设置与最近的出错记录，不含任何照片。下面就是会发出去的全部内容。"
+                text = "遇到问题时，可复制这份日志给开发者排查：里面只有机型、系统、相机能力、拍摄设置与最近的出错记录，不含任何照片，也不会自动上传。"
                 textSize = 13f; setTextColor(Style.TEXT_2); setLineSpacing(0f, 1.3f)
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
             addView(body, LinearLayout.LayoutParams(-1, -2))

@@ -18,6 +18,8 @@ shared vec3 shared_model_bias[2][3];
 shared vec3 shared_model_dmax;
 
 shared vec3 shared_coupler_col0, shared_coupler_col1, shared_coupler_col2;
+// a film of the user's own scales each column (alpha, 0: as it comes)
+shared vec3 shared_coupler_scale;
 shared vec3 shared_grain_area_fast, shared_grain_area_mid, shared_grain_area_slow;
 shared vec3 shared_grain_uniformity;
 shared vec3 shared_grain_dmin;
@@ -113,9 +115,9 @@ void setup_density_model_slot(int slot, int stock, vec3 gamma, float mix_ex, boo
       }
       else if (phys)
       {
-        if (tid == 10)      shared_coupler_col0       = val.rgb;
-        else if (tid == 11) shared_coupler_col1       = val.rgb;
-        else if (tid == 12) shared_coupler_col2       = val.rgb;
+        if (tid == 10)      { shared_coupler_col0 = val.rgb; shared_coupler_scale.x = val.a > 0.0 ? val.a : 1.0; }
+        else if (tid == 11) { shared_coupler_col1 = val.rgb; shared_coupler_scale.y = val.a > 0.0 ? val.a : 1.0; }
+        else if (tid == 12) { shared_coupler_col2 = val.rgb; shared_coupler_scale.z = val.a > 0.0 ? val.a : 1.0; }
         else if (tid == 13) shared_grain_area_fast    = val.rgb;
         else if (tid == 14) shared_grain_area_mid     = val.rgb;
         else if (tid == 15) shared_grain_area_slow    = val.rgb;
@@ -177,15 +179,15 @@ void setup_coupler_matrix()
   if (tid == 0)
   {
     mat3 M_raw = mat3(shared_coupler_col0, shared_coupler_col1, shared_coupler_col2);
-    // Reversal stocks carry their own inhibitor set, as the reference spektrafilm's: weak
-    // same-layer terms and the red layer holding back green the most (columns are donors:
-    // the red, green and blue layers' effect on red, green, blue), not the negatives' set
-    // scaled down.
-    if (shared_model_positive[s_model_film] != 0)
-      M_raw = mat3(vec3(0.12, 0.12, 0.06), vec3(0.08, 0.08, 0.06), vec3(0.06, 0.06, 0.06));
+    // Each stock (both negatives and reversal stocks) carries its own per-stock inhibitor
+    // matrix in filmsim.lut (columns are donors: red, green, blue layers' effect on r, g, b),
+    // synced to the reference spektrafilm's physical coupler rates (e.g. Provia 1.3x, Velvia 0.9x).
     vec3 c_ref = M_raw * (0.5 * shared_model_dmax);
     vec3 lang_k = max(vec3(params.langmuir_r, params.langmuir_g, params.langmuir_b), vec3(1e-3));
-    shared_M = M_raw * params.cp_amt;
+    // a film of the user's own: each layer's inhibitors scaled as cp amt scales them all (on
+    // the inhibition, not on its reference level below)
+    vec3 s = shared_coupler_scale;
+    shared_M = M_raw * mat3(vec3(s.x, 0.0, 0.0), vec3(0.0, s.y, 0.0), vec3(0.0, 0.0, s.z)) * params.cp_amt;
     shared_c_ref = c_ref;
     shared_Kr = lang_k * (2.0 * c_ref);
     shared_langmuir_k_dmax = lang_k * shared_model_dmax;
@@ -429,9 +431,11 @@ void setup_scan_illuminant()
 
     // A slide is seen as it is: against the lamp, its clear base no whiter than its own
     // transmittance (as the reference spektrafilm scans one). Negatives keep filmsim's rule.
-    ae_val = (params.process != s_process_scan_neg || is_positive_stock) ? (scan_illuminant * cmf.y) : factor_vec.g;
-    if(missing) ae_val = 0.0;
-    wp_val = missing ? vec3(0.0) : scan_illuminant * cmf;
+    // The viewing lamp's white point (wp_val) and slide reference luminance always integrate
+    // across the full visible spectrum, never dropping short wavelengths where a stock's dye
+    // table has NaNs (e.g. Kodachrome 64 at 380-420 nm), which otherwise shifted scan_adapt blue.
+    ae_val = (params.process != s_process_scan_neg || is_positive_stock) ? (scan_illuminant * cmf.y) : (missing ? 0.0 : factor_vec.g);
+    wp_val = scan_illuminant * cmf;
   }
 
   SUBGROUP_REDUCE(float, x, 0.0, ae_val, shared_scan_autoexp_norm);

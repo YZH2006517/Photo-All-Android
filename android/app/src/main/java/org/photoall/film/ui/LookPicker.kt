@@ -20,9 +20,12 @@ import kotlin.math.roundToInt
  * Colours are fixed: it sits on the picture.
  */
 class LookPicker(context: Context) : HorizontalScrollView(context) {
-    class Item(val title: String, val icon: (Context) -> View)
+    /** [kept]: in 收藏, framed with a star (see [KeptMark]). */
+    class Item(val title: String, val kept: Boolean = false, val icon: (Context) -> View)
 
     var onHover: (Int) -> Unit = {}
+    /** A long press on look [index] (null: none, the press is a tap). */
+    var onLongPress: ((Int) -> Unit)? = null
     var onSettle: (Int) -> Unit = {}
 
     private val density = resources.displayMetrics.density
@@ -45,6 +48,10 @@ class LookPicker(context: Context) : HorizontalScrollView(context) {
     init {
         isHorizontalScrollBarEnabled = false
         overScrollMode = OVER_SCROLL_NEVER
+        // the look in the middle grows (1.08): its frame and star may stand past the strip's top
+        clipChildren = false
+        clipToPadding = false
+        row.clipChildren = false
         addView(row, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
     }
 
@@ -52,29 +59,171 @@ class LookPicker(context: Context) : HorizontalScrollView(context) {
     fun show(items: List<Item>, selected: Int) {
         row.removeAllViews()
         count = items.size
-        for ((i, item) in items.withIndex()) {
-            row.addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                contentDescription = item.title
-                addView(item.icon(context), LinearLayout.LayoutParams((34 * density).roundToInt(), (44 * density).roundToInt()))
-                addView(TextView(context).apply {
-                    text = item.title
-                    textSize = 10f
-                    maxLines = 2
-                    gravity = Gravity.CENTER
-                    includeFontPadding = false
-                    setTextColor(0xfff2f0ea.toInt())
-                    setShadowLayer(4f, 0f, 0f, 0xcc000000.toInt())
-                    setPadding(0, (5 * density).roundToInt(), 0, 0)
-                }, LinearLayout.LayoutParams(itemW - (6 * density).roundToInt(), LinearLayout.LayoutParams.WRAP_CONTENT))
-                setOnClickListener { smoothScrollTo(i * itemW, 0); lastX = -1; removeCallbacks(watch); postDelayed(watch, 120) }
-            }, LinearLayout.LayoutParams(itemW, LinearLayout.LayoutParams.MATCH_PARENT))
-        }
+        for (item in items) row.addView(cell(item), LinearLayout.LayoutParams(itemW, LinearLayout.LayoutParams.MATCH_PARENT))
         centered = selected.coerceIn(0, maxOf(0, count - 1))
         post {
             scrollTo(centered * itemW, 0)
             shade()
+        }
+    }
+
+    /** One look: its picture (in a frame with a star when kept) over its name. */
+    private fun cell(item: Item): View = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        contentDescription = item.title
+        addView(FrameLayout(context).apply {
+            clipChildren = false
+            addView(item.icon(context), FrameLayout.LayoutParams((34 * density).roundToInt(), (44 * density).roundToInt(), Gravity.CENTER))
+            addView(KeptMark(context).apply { set(item.kept, animate = false) }, FrameLayout.LayoutParams(-1, -1))
+        }, LinearLayout.LayoutParams((46 * density).roundToInt(), (54 * density).roundToInt()).apply {
+            topMargin = (4 * density).roundToInt() // room for the middle one's growth: its star is not cut
+        })
+        addView(TextView(context).apply {
+            text = item.title
+            textSize = 10f
+            // one line: a name too long for it runs round, in the middle one only (the others
+            // fade at the edge), not two lines cut off under the strip
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.MARQUEE
+            marqueeRepeatLimit = -1
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength((10 * density).roundToInt())
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setTextColor(0xfff2f0ea.toInt())
+            setShadowLayer(4f, 0f, 0f, 0xcc000000.toInt())
+            setPadding(0, 0, 0, 0)
+        }, LinearLayout.LayoutParams(itemW - (6 * density).roundToInt(), LinearLayout.LayoutParams.WRAP_CONTENT))
+        // where it stands now (looks come and go from 收藏), not where it stood when made
+        setOnClickListener { v -> val i = row.indexOfChild(v); smoothScrollTo(i * itemW, 0); lastX = -1; removeCallbacks(watch); postDelayed(watch, 120) }
+        setOnLongClickListener { v -> val press = onLongPress ?: return@setOnLongClickListener false; press(row.indexOfChild(v)); true }
+    }
+
+    private fun markOf(index: Int): KeptMark? =
+        ((row.getChildAt(index) as? LinearLayout)?.getChildAt(0) as? FrameLayout)?.getChildAt(1) as? KeptMark
+
+    /** Look [index] into 收藏 or out of it: its frame and star come or go. */
+    fun setKept(index: Int, kept: Boolean) { markOf(index)?.set(kept, animate = true) }
+
+    /**
+     * A look comes in at [at] (into 收藏): what is on screen stays where it is (the strip moves
+     * along by one under it, before it is drawn), the newcomer rises into its place.
+     */
+    fun insert(at: Int, item: Item) {
+        val v = cell(item)
+        row.addView(v, at, LinearLayout.LayoutParams(itemW, LinearLayout.LayoutParams.MATCH_PARENT))
+        count++
+        val shift = at <= centered
+        if (shift) centered++
+        val target = centered * itemW
+        row.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                row.viewTreeObserver.removeOnPreDrawListener(this)
+                if (shift) { following = target; scrollTo(target, 0); following = -1 }
+                shade()
+                v.translationY = 14 * density
+                v.animate().translationY(0f).setDuration(320).setInterpolator(EASE).start()
+                return true
+            }
+        })
+    }
+
+    /**
+     * Look [at] goes (out of 收藏): it shrinks away, the strip closes up without moving what is
+     * on screen, and [centreAfter] (the same look in its family, when it was the one in the
+     * middle) glides into the middle, chosen already.
+     */
+    fun remove(at: Int, centreAfter: Int) {
+        val v = row.getChildAt(at) ?: return
+        val wasCentre = at == centered
+        v.animate().cancel()
+        v.animate().alpha(0f).scaleX(0.5f).scaleY(0.5f).setDuration(170).setInterpolator(android.view.animation.AccelerateInterpolator())
+            .withEndAction {
+                val i = row.indexOfChild(v)
+                if (i < 0) return@withEndAction
+                row.removeViewAt(i)
+                count--
+                if (!wasCentre && i < centered) {
+                    centered--
+                    val target = centered * itemW
+                    row.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+                        override fun onPreDraw(): Boolean {
+                            row.viewTreeObserver.removeOnPreDrawListener(this)
+                            following = target; scrollTo(target, 0); following = -1
+                            shade()
+                            return true
+                        }
+                    })
+                } else if (wasCentre) {
+                    centered = centreAfter.coerceIn(0, maxOf(0, count - 1))
+                    // from where it is to the family's copy: one smooth glide, no hover on the way
+                    row.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+                        override fun onPreDraw(): Boolean {
+                            row.viewTreeObserver.removeOnPreDrawListener(this)
+                            following = centered * itemW
+                            smoothScrollTo(following, 0)
+                            shade()
+                            return true
+                        }
+                    })
+                } else shade()
+            }.start()
+    }
+
+    /**
+     * The mark of a look in 收藏: a fine amber frame round its picture and a five-pointed star
+     * at its corner. It comes with a little spring and goes with a quick fade.
+     */
+    class KeptMark(context: Context) : View(context) {
+        private val d = resources.displayMetrics.density
+        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        private val star = android.graphics.Path()
+        private var shown = 0f
+        private var anim: android.animation.ValueAnimator? = null
+
+        fun set(kept: Boolean, animate: Boolean) {
+            anim?.cancel()
+            val to = if (kept) 1f else 0f
+            if (!animate) { shown = to; invalidate(); return }
+            anim = android.animation.ValueAnimator.ofFloat(shown, to).apply {
+                duration = if (kept) 420 else 200
+                interpolator = if (kept) android.view.animation.OvershootInterpolator(2.2f) else android.view.animation.AccelerateInterpolator()
+                addUpdateListener { shown = it.animatedValue as Float; invalidate() }
+                start()
+            }
+        }
+
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            if (shown <= 0.001f) return
+            val a = shown.coerceIn(0f, 1f)
+            val amber = 0xf2b544
+            // the frame: drawn in from slightly larger, settling round the picture
+            val grow = (1f - shown) * 6 * d
+            paint.style = android.graphics.Paint.Style.STROKE
+            paint.strokeWidth = 1.6f * d
+            paint.color = ((a * 230).toInt() shl 24) or amber
+            paint.setShadowLayer(3 * d, 0f, 0f, ((a * 0x99).toInt() shl 24))
+            val inset = 2.5f * d - grow
+            canvas.drawRoundRect(inset, inset, width - inset, height - inset, 7 * d, 7 * d, paint)
+            paint.clearShadowLayer()
+            // the star at the top right corner, standing on the frame
+            val r = 6f * d * shown.coerceAtLeast(0f)
+            // on the frame's corner, wholly inside the cell (its points reach 6 dp out)
+            val cx = width - 7f * d; val cy = 7f * d
+            star.reset()
+            for (k in 0 until 10) {
+                val rr = if (k % 2 == 0) r else r * 0.45f
+                val ang = Math.toRadians(-90.0 + k * 36.0)
+                val x = cx + rr * Math.cos(ang).toFloat(); val y = cy + rr * Math.sin(ang).toFloat()
+                if (k == 0) star.moveTo(x, y) else star.lineTo(x, y)
+            }
+            star.close()
+            paint.style = android.graphics.Paint.Style.FILL
+            paint.color = ((a * 255).toInt() shl 24) or amber
+            paint.setShadowLayer(3 * d, 0f, 1 * d, ((a * 0xaa).toInt() shl 24))
+            canvas.drawPath(star, paint)
+            paint.clearShadowLayer()
         }
     }
 
@@ -94,7 +243,24 @@ class LookPicker(context: Context) : HorizontalScrollView(context) {
         }.start()
     }
 
-    /** The looks rise into place, the middle one first and the rest spreading out from it. */
+    /**
+     * Glides to look [index], chosen elsewhere (the film wheel): no hover or settle on the way,
+     * the choice is made already.
+     */
+    fun follow(index: Int) {
+        if (count == 0) return
+        val target = index.coerceIn(0, count - 1)
+        removeCallbacks(watch)
+        centered = target
+        following = target * itemW
+        if (scrollX == following) { following = -1; return }
+        smoothScrollTo(following, 0)
+    }
+
+    /** The scroll position a [follow] is gliding to (-1: none). */
+    private var following = -1
+
+        /** The looks rise into place, the middle one first and the rest spreading out from it. */
     fun bloom(rise: Float, quick: Boolean = false) {
         for (i in 0 until row.childCount) {
             val v = row.getChildAt(i)
@@ -119,6 +285,13 @@ class LookPicker(context: Context) : HorizontalScrollView(context) {
         }
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // the holders let the grown look's star through too
+        var p = parent as? android.view.ViewGroup
+        repeat(2) { p?.clipChildren = false; p?.clipToPadding = false; p = p?.parent as? android.view.ViewGroup }
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         // side padding so the first and the last can stand in the middle
@@ -130,7 +303,9 @@ class LookPicker(context: Context) : HorizontalScrollView(context) {
     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
         super.onScrollChanged(l, t, oldl, oldt)
         val i = (l.toFloat() / itemW).roundToInt().coerceIn(0, maxOf(0, count - 1))
-        if (i != centered && count > 0) {
+        if (following >= 0) {
+            if (l == following) following = -1
+        } else if (i != centered && count > 0) {
             centered = i
             onHover(i)
         }
@@ -148,13 +323,19 @@ class LookPicker(context: Context) : HorizontalScrollView(context) {
             v.scaleY = s
             v.alpha = 1f - 0.28f * d
             (v as? LinearLayout)?.getChildAt(1)?.let { label ->
-                (label as TextView).setTextColor(if (d < 0.5f) Style.ACCENT else 0xfff2f0ea.toInt())
-                label.typeface = if (d < 0.5f) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                // set only when it changes: a typeface set lays the label out again, and this runs every scrolled frame
+                val ink = if (d < 0.5f) Style.ACCENT else 0xfff2f0ea.toInt()
+                if ((label as TextView).currentTextColor != ink) label.setTextColor(ink)
+                val face = if (d < 0.5f) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                if (label.typeface != face) label.typeface = face
+                // only the middle one's name runs round (its state set only when it changes)
+                if (label.isSelected != (d < 0.5f)) label.isSelected = d < 0.5f
             }
         }
     }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) following = -1 // a finger takes over
         val handled = super.onTouchEvent(ev)
         if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
             removeCallbacks(watch)

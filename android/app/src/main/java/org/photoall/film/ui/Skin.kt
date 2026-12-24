@@ -25,7 +25,8 @@ import kotlin.math.sin
  *
  * - 神圣: a manuscript page. Bone paper, ink, matte gold leaf, rubric red; heavenly spheres
  *   in pencil, a rose-window shutter of gold leaf with ink tracery.
- * - 相机拟物: a mechanical camera in matte black paint and bead-blasted aluminium. No shine.
+ * - 相机拟物 (经典): liquid glass — frosted panes and keys over a lit grey, a white shutter in
+ *   a glass ring (the default theme's glass, with the style's amber); its landscape film body.
  * - 二次元: stickers with a heavy ink outline.
  * - 宿命: survey and letters. Bone paper, ink, one ultramarine disc with a non-human eye,
  *   orbits that never meet, a flock crossing.
@@ -45,7 +46,9 @@ object Skin {
      * the red display; see camera.Rangefinder). Held sideways when chosen.
      */
     const val RANGEFINDER = 5
-    val names = listOf("", "光", "经典", "漫", "风", "旁轴")
+    /** 圣诞: a week's guest (see [Christmas], which draws it and says when it is over). Always the last. */
+    const val CHRISTMAS = 6
+    val names = listOf("", "光", "经典", "漫", "风", "旁轴", "圣诞")
 
     var kind = CLASSIC
         private set
@@ -113,8 +116,10 @@ object Skin {
     private val palettes = mapOf(
         SACRED to Palette("神圣", BONE, BONE_2, 0xffe6e1d4.toInt(), 0xffb9b3a5.toInt(),
             INK, 0xff4a463f.toInt(), 0xff8e8778.toInt(), GOLD, INK, 0xd9161514.toInt(), light = true),
-        CAMERA to Palette("相机拟物", 0xff151414.toInt(), 0xff1c1c1d.toInt(), 0xff262628.toInt(), 0xff3a3a3c.toInt(),
-            0xffe6e3d9.toInt(), 0xffa9a59b.toInt(), 0xff5f5d58.toInt(), 0xffe3b341.toInt(), 0xff141414.toInt(), 0xd90b0b0c.toInt()),
+        // 经典 in liquid glass: frosted panes (white at a low alpha) over a lit grey, amber for what is on
+        CAMERA to Palette("相机拟物", 0xff2a2a2d.toInt(), 0x2effffff, 0x47ffffff, 0x1fffffff,
+            // words light on the grey glass: the second and third greys lifted well clear of it
+            0xfff4f2ec.toInt(), 0xffdcd8ce.toInt(), 0xffb3afa5.toInt(), 0xffe3b341.toInt(), 0xff141414.toInt(), 0xd90b0b0c.toInt()),
         ANIME to Palette("二次元", 0xfffff7fb.toInt(), 0xffffffff.toInt(), YELLOW, NAVY,
             NAVY, 0xff4a438c.toInt(), 0xffa9a5cc.toInt(), SAKURA, NAVY, 0xd91b1464.toInt(), light = true),
         FATE to Palette("宿命", PAPER, 0xffefede6.toInt(), 0xffe4e2da.toInt(), 0xffb5b3ab.toInt(),
@@ -122,11 +127,12 @@ object Skin {
         // vulcanite black, chrome-white engraving, the display's red
         RANGEFINDER to Palette("旁轴", 0xff111111.toInt(), 0xff1a1a1a.toInt(), 0xff252525.toInt(), 0xff383838.toInt(),
             0xffeceae4.toInt(), 0xffa9a69f.toInt(), 0xff5c5a56.toInt(), 0xffe0362a.toInt(), 0xffffffff.toInt(), 0xd90a0a0a.toInt()),
+        CHRISTMAS to Christmas.palette,
     )
 
     /** Chooses the style; returns its palette, or null for the theme's own. */
     fun load(index: Int): Palette? {
-        kind = index.coerceIn(CLASSIC, RANGEFINDER)
+        kind = index.coerceIn(CLASSIC, CHRISTMAS)
         return palettes[kind]
     }
 
@@ -136,6 +142,7 @@ object Skin {
         CAMERA -> Typeface.create("sans-serif-condensed", Typeface.BOLD)
         RANGEFINDER -> Typeface.create("sans-serif-light", Typeface.NORMAL) // engraved, fine
         ANIME -> Typeface.create("sans-serif-black", Typeface.ITALIC)
+        CHRISTMAS -> Christmas.figures
         else -> Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     }
 
@@ -360,6 +367,7 @@ object Skin {
     // ----- backdrop ---------------------------------------------------------------------
 
     class Backdrop(private val density: Float, private val landscape: Boolean) : Drawable() {
+        init { if (kind == CAMERA) Style.watchAmbient(this) }
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         private val numerals = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -373,7 +381,6 @@ object Skin {
             else -> null
         }
         private val texture: BitmapShader? = when (kind) {
-            CAMERA -> grain(64, 0xff1c1c1d.toInt(), 0xff252526.toInt(), 0xff121213.toInt())
             RANGEFINDER -> vulcanite((44 * density).toInt().coerceAtLeast(32), density)
             ANIME -> {
                 val s = (14 * density).toInt()
@@ -383,6 +390,7 @@ object Skin {
             }
             else -> null
         }
+        private val wood = if (kind == CHRISTMAS) Christmas.Scene(density, landscape) else null
 
         override fun draw(canvas: Canvas) {
             val w = bounds.width().toFloat()
@@ -391,6 +399,7 @@ object Skin {
             val sx = -tiltX * 10 * d
             val sy = tiltY * 10 * d
             when (kind) {
+                CHRISTMAS -> wood?.draw(canvas, w, h)
                 SACRED -> {
                     canvas.drawColor(BONE)
                     // the light enters above the upper left; the page is warmer near it
@@ -549,9 +558,17 @@ object Skin {
                     line.strokeCap = Paint.Cap.BUTT
                 }
                 CAMERA -> {
-                    paint.shader = texture
-                    canvas.drawRect(0f, 0f, w, h, paint)
-                    paint.shader = LinearGradient(0f, 0f, 0f, h, intArrayOf(0x00000000, 0x59000000), null, Shader.TileMode.CLAMP)
+                    // liquid glass: the latest photo's colours under it all (the glass bends them,
+                    // as Glisse's glass bends its wallpaper), else a grey lit from above; a soft
+                    // pool of light that drifts a little with the tilt
+                    // the photo is the window's own ground (Style.Ambient), the same one the glass reads:
+                    // this lets it through; without it, the grey
+                    if (Style.ambient == null) {
+                        paint.shader = LinearGradient(0f, 0f, 0f, h, intArrayOf(0xff48484b.toInt(), 0xff2e2e31.toInt(), 0xff1b1b1d.toInt()), null, Shader.TileMode.CLAMP)
+                        canvas.drawRect(0f, 0f, w, h, paint)
+                    }
+                    paint.shader = RadialGradient(w * 0.3f + sx * 2, -h * 0.05f + sy * 2, maxOf(w, h) * 0.9f,
+                        intArrayOf(0x1fffffff, 0x08ffffff, 0x00ffffff), floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
                     canvas.drawRect(0f, 0f, w, h, paint)
                     paint.shader = null
                 }
@@ -624,8 +641,11 @@ object Skin {
         private var pressed = false
         private val leaf = grain(48, GOLD, 0xffbf9a48.toInt(), 0xff8c6c28.toInt())
         private val blasted = grain(48, 0xffa5a49f.toInt(), 0xffb2b1ac.toInt(), 0xff95948f.toInt())
+        private val release by lazy { Christmas.Release(density) }
         /** The moment of the last shot (seconds of [time]), for the blink and the turn. */
         var shotAt = -10f
+        /** 经典: the well is QWEA0's glass around the button (LiquidKeys); only the disc is drawn. */
+        var bare = false
 
         override fun isStateful() = true
         override fun onStateChange(state: IntArray): Boolean {
@@ -645,6 +665,7 @@ object Skin {
             paint.style = Paint.Style.FILL
             paint.shader = null
             when (kind) {
+                CHRISTMAS -> release.draw(canvas, cx, cy, r, pressed, since)
                 SACRED -> {
                     paint.color = 0xff8e8778.toInt()
                     canvas.drawCircle(cx - 4 * d, cy + 4 * d, r * 0.92f, paint)
@@ -720,64 +741,33 @@ object Skin {
                     paint.style = Paint.Style.FILL
                 }
                 CAMERA -> {
-                    // the collar stands off the plate: its wall below it, a shadow under that
-                    val wallH = 0f
-                    val wx = 0f
-                    canvas.save()
-                    canvas.scale(0.84f, 0.84f, cx, cy)
-                    canvas.translate(0f, -wallH * 0.6f)
-                    paint.color = 0xff000000.toInt()
-                    paint.setShadowLayer(9 * d, -tiltX * 4 * d, 5 * d, 0xc0000000.toInt())
-                    canvas.drawCircle(cx + wx, cy + wallH, r, paint)
+                    // liquid glass: a glass well (Glisse's, see Style.Lens; frosted where it can't
+                    // be drawn), a white disc that sinks a little when pressed (r is already smaller then)
+                    val v = callback as? android.view.View
+                    val well = android.graphics.RectF(cx - r * 0.98f, cy - r * 0.98f, cx + r * 0.98f, cy + r * 0.98f)
+                    if (!bare && (v == null || !Style.Lens.draw(canvas, v, well, r * 0.98f, d, Style.Lens.Kind.LENS, dark = true, pressed = pressed))) {
+                        paint.color = 0x2effffff
+                        canvas.drawCircle(cx, cy, r * 0.98f, paint)
+                        paint.style = Paint.Style.STROKE
+                        paint.strokeWidth = 1f * d
+                        paint.shader = LinearGradient(0f, cy - r, 0f, cy + r, intArrayOf(0x73ffffff, 0x1affffff, 0x0affffff, 0x2effffff),
+                            floatArrayOf(0f, 0.3f, 0.7f, 1f), Shader.TileMode.CLAMP)
+                        canvas.drawCircle(cx, cy, r * 0.98f - 0.5f * d, paint)
+                        paint.shader = null
+                    }
+                    paint.strokeWidth = 3.2f * d
+                    paint.color = 0xf2ffffff.toInt()
+                    canvas.drawCircle(cx, cy, r * 0.86f, paint)
+                    paint.style = Paint.Style.FILL
+                    paint.color = if (pressed) 0xffdcdce0.toInt() else 0xfff5f5f7.toInt()
+                    paint.setShadowLayer(4 * d, 0f, 1.5f * d, 0x40000000)
+                    canvas.drawCircle(cx, cy, r * 0.74f, paint)
                     paint.clearShadowLayer()
-                    for (k in 14 downTo 1) {
-                        val f = k / 14f
-                        val v = (0x6a - 0x44 * f).toInt()
-                        paint.color = android.graphics.Color.rgb(v, v, v - 4)
-                        canvas.drawCircle(cx + wx * f, cy + wallH * f, r, paint)
+                    // the blink of a shot: the disc dims and comes back
+                    if (since in 0f..0.35f) {
+                        paint.color = ((0x66 * sin(since / 0.35f * Math.PI.toFloat())).toInt().coerceIn(0, 255) shl 24)
+                        canvas.drawCircle(cx, cy, r * 0.74f, paint)
                     }
-                    // knurled collar, a ring of blasted aluminium, the button with its cable-release socket
-                    paint.color = 0xff2a2a2b.toInt()
-                    canvas.drawCircle(cx, cy, r, paint)
-                    paint.color = 0xff6a6964.toInt()
-                    canvas.drawCircle(cx, cy, r * 0.97f, paint)
-                    paint.style = Paint.Style.STROKE
-                    paint.strokeWidth = 1.1f * d
-                    paint.color = 0xff4a4945.toInt()
-                    for (i in 0 until 90) {
-                        val a = i * 4f * Math.PI.toFloat() / 180f
-                        canvas.drawLine(cx + r * 0.82f * cos(a), cy + r * 0.82f * sin(a), cx + r * 0.96f * cos(a), cy + r * 0.96f * sin(a), paint)
-                    }
-                    paint.style = Paint.Style.FILL
-                    paint.shader = blasted
-                    canvas.drawCircle(cx, cy, r * 0.8f, paint)
-                    // the ring's turned face: two faint lobes of reflection, swinging with the light
-                    val lobes = android.graphics.SweepGradient(cx, cy, intArrayOf(0x00ffffff, 0x30ffffff, 0x00ffffff, 0x24000000, 0x00ffffff, 0x30ffffff, 0x00ffffff, 0x24000000, 0x00ffffff), null)
-                    val turn = android.graphics.Matrix()
-                    turn.setRotate(-38f + tiltX * 55f + tiltY * 25f, cx, cy)
-                    lobes.setLocalMatrix(turn)
-                    paint.shader = lobes
-                    canvas.drawCircle(cx, cy, r * 0.8f, paint)
-                    paint.shader = null
-                    paint.color = 0xff2a2a2b.toInt()
-                    canvas.drawCircle(cx, cy, r * 0.6f, paint)
-                    // the button stands above the ring, and goes down into it when pressed
-                    val up = 0f
-                    paint.color = 0xff55544f.toInt()
-                    canvas.drawCircle(cx, cy, r * 0.55f, paint)
-                    paint.shader = blasted
-                    canvas.drawCircle(cx, cy - up, r * 0.55f, paint)
-                    paint.shader = null
-                    canvas.translate(0f, -up)
-                    paint.color = 0xff161617.toInt()
-                    canvas.drawCircle(cx, cy, r * 0.2f, paint)
-                    paint.style = Paint.Style.STROKE
-                    paint.strokeWidth = 0.9f * d
-                    paint.color = 0xff3a3a3c.toInt()
-                    canvas.drawCircle(cx, cy, r * 0.13f, paint)
-                    canvas.drawCircle(cx, cy, r * 0.07f, paint)
-                    paint.style = Paint.Style.FILL
-                    canvas.restore()
                 }
                 RANGEFINDER -> {
                     // a chrome release, domed and polished, in a black knurled collar; the cable thread at its heart
@@ -936,6 +926,7 @@ object Skin {
             val radius = if (radiusDp < 0) min(rect.width(), rect.height()) / 2 else radiusDp * d
             paint.style = Paint.Style.FILL
             when (kind) {
+                CHRISTMAS -> Christmas.enamel(canvas, paint, rect, radius, d, pressed)
                 SACRED, FATE -> {
                     paint.color = if (pressed) (if (kind == SACRED) 0xffe6e1d4.toInt() else 0xffe4e2da.toInt()) else (if (kind == SACRED) BONE_2 else 0xffefede6.toInt())
                     canvas.drawRoundRect(rect, radius, radius, paint)
@@ -960,15 +951,25 @@ object Skin {
                     }
                 }
                 CAMERA -> {
-                    paint.color = 0xff050505.toInt()
-                    canvas.drawRoundRect(rect.left, rect.top + lip, rect.right, rect.bottom + lip, radius, radius, paint)
-                    if (pressed) rect.offset(0f, lip * 0.7f)
-                    paint.color = 0xff232324.toInt()
+                    // liquid glass (Glisse's, see Style.Lens): the body behind bent through the key
+                    // held, it grows a little (Glisse's lens: 1.06)
+                    val v = callback as? android.view.View
+                    val held = android.graphics.RectF(rect).apply { if (pressed) inset(-width() * 0.03f, -height() * 0.03f) }
+                    if (v != null && Style.Lens.draw(canvas, v, held, if (radiusDp < 0) min(held.width(), held.height()) / 2 else radius,
+                            d, Style.Lens.Kind.LENS, dark = true, pressed = pressed)) return
+                    // liquid glass: a pane of frost, the light caught across its top, a rim bright
+                    // above and faint below; brighter while pressed
+                    paint.color = if (pressed) 0x47ffffff else 0x2effffff
+                    canvas.drawRoundRect(rect, radius, radius, paint)
+                    paint.shader = LinearGradient(0f, rect.top, 0f, rect.bottom, intArrayOf(0x24ffffff, 0x06ffffff, 0x00ffffff, 0x08ffffff),
+                        floatArrayOf(0f, 0.45f, 0.75f, 1f), Shader.TileMode.CLAMP)
                     canvas.drawRoundRect(rect, radius, radius, paint)
                     paint.style = Paint.Style.STROKE
                     paint.strokeWidth = 1f * d
-                    paint.color = 0xff55544f.toInt()
+                    paint.shader = LinearGradient(0f, rect.top, 0f, rect.bottom, intArrayOf(0x73ffffff, 0x1affffff, 0x0affffff, 0x2effffff),
+                        floatArrayOf(0f, 0.3f, 0.7f, 1f), Shader.TileMode.CLAMP)
                     canvas.drawRoundRect(rect, radius, radius, paint)
+                    paint.shader = null
                 }
                 RANGEFINDER -> {
                     paint.color = 0xff000000.toInt()
@@ -1007,9 +1008,11 @@ object Skin {
     private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
     fun drawFinderFrame(canvas: Canvas, w: Float, h: Float, density: Float, around: Int) {
+        if (kind == CHRISTMAS) return // the film round the picture is its frame (Christmas.drawGate)
         edgePaint.strokeWidth = (if (kind == ANIME) 3f else 1.2f) * density
         edgePaint.color = when (kind) {
-            CAMERA, RANGEFINDER -> 0xff000000.toInt()
+            CAMERA -> 0x33ffffff
+            RANGEFINDER -> 0xff000000.toInt()
             ANIME -> NAVY
             else -> INK
         }
@@ -1056,7 +1059,7 @@ object Skin {
 
         fun fire() {
             onFire()
-            if (kind != SACRED && kind != ANIME && kind != FATE) return
+            if (kind != SACRED && kind != ANIME && kind != FATE && kind != CHRISTMAS) return
             run.cancel()
             run.start()
         }
@@ -1067,6 +1070,7 @@ object Skin {
             val h = height.toFloat()
             val glow = if (t < 0.25f) t / 0.25f else 1f - (t - 0.25f) / 0.75f
             when (kind) {
+                CHRISTMAS -> Christmas.flare(canvas, paint, w, h, glow)
                 SACRED -> {
                     paint.shader = RadialGradient(w / 2, h * 0.3f, maxOf(w, h) * 0.85f,
                         intArrayOf(0xfffffbef.toInt(), 0xb3e8ce8c.toInt(), 0x00e8ce8c), floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
@@ -1172,6 +1176,7 @@ class ThemeReveal(context: Context, private val old: Bitmap) : View(context) {
         val dst = android.graphics.RectF(0f, 0f, w, h)
         val far = kotlin.math.hypot(w, h)
         when (Skin.kind) {
+            Skin.CHRISTMAS -> Christmas.wind(c, p, old, dst, d, t)
             Skin.SACRED -> {
                 // taken into the light: the old page whitens, then opens from where the light enters
                 val r = ease((t - 0.22f) / 0.78f) * far * 1.1f
@@ -1269,13 +1274,17 @@ class ThemePicker(context: Context, current: Int, onPick: (Int) -> Unit) : andro
         setFadingEdgeLength((36 * resources.displayMetrics.density).toInt())
         val d = resources.displayMetrics.density
         val row = android.widget.LinearLayout(context)
-        val titles = Style.palettes.map { it.name } + Skin.names.drop(1)
-        titles.forEachIndexed { i, title ->
+        val names = Style.palettes.map { it.name } + Skin.names.drop(1)
+        val titles = if (Christmas.open) names.dropLast(1) + "圣诞 · 限时" else names.dropLast(1)
+        // the week's guest stands first, where it is seen without scrolling; its index stays its own
+        val order = if (Christmas.open) listOf(titles.lastIndex) + (0 until titles.lastIndex) else titles.indices.toList()
+        for (i in order) {
+            val title = titles[i]
             row.addView(Card(context, i, title, i == current).apply { setOnClickListener { onPick(i) } },
                 android.widget.LinearLayout.LayoutParams((94 * d).toInt(), -1).apply { marginEnd = (10 * d).toInt() })
         }
         addView(row)
-        post { scrollTo(((current - 1) * 104 * d).toInt().coerceAtLeast(0), 0) }
+        post { scrollTo(if (Christmas.open) 0 else ((current - 1) * 104 * d).toInt().coerceAtLeast(0), 0) }
     }
 
     private class Card(context: Context, private val index: Int, private val title: String, private val chosen: Boolean) : View(context) {

@@ -29,7 +29,15 @@ internal object Mat {
         t ?: return null
         val r = arrayOfNulls<Rational>(9)
         t.copyElements(r, 0)
-        return DoubleArray(9) { r[it]!!.toDouble() }
+        val out = DoubleArray(9)
+        for (i in 0 until 9) {
+            val rat = r[i] ?: return null
+            if (!rat.isFinite || rat.isNaN) return null
+            val v = rat.toDouble()
+            if (!v.isFinite()) return null
+            out[i] = v
+        }
+        return out
     }
 
     private val bradfordM = doubleArrayOf(0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296)
@@ -78,7 +86,8 @@ class Calibration(get: (CameraCharacteristics.Key<*>) -> Any?) {
         fm2 = Mat.of(key(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)) ?: fm1
         ctCurve = (2000..12000 step 100).map { t ->
             val cam = Mat.apply(xyzToCamera(t.toDouble()), planckXyz(t.toDouble()))
-            Triple(t.toDouble(), cam[0] / cam[1], cam[2] / cam[1])
+            val g = if (abs(cam[1]) > 1e-12) cam[1] else 1.0
+            Triple(t.toDouble(), cam[0] / g, cam[2] / g)
         }
     }
 
@@ -97,9 +106,15 @@ class Calibration(get: (CameraCharacteristics.Key<*>) -> Any?) {
         } else {
             // camera = CM * XYZ; balanced c' = c / neutral -> XYZ = CM^-1 * diag(neutral) * c'
             val cm = xyzToCamera(t)
-            val neutral = Mat.apply(cm, planckXyz(t)).let { n -> doubleArrayOf(n[0] / n[1], 1.0, n[2] / n[1]) }
+            val neutral = Mat.apply(cm, planckXyz(t)).let { n ->
+                val g = if (abs(n[1]) > 1e-12) n[1] else 1.0
+                doubleArrayOf(n[0] / g, 1.0, n[2] / g)
+            }
             val m = Mat.mul(Mat.invert(cm) ?: Mat.diag(1.0, 1.0, 1.0), Mat.diag(neutral[0], 1.0, neutral[2]))
-            val white = Mat.apply(m, doubleArrayOf(1.0, 1.0, 1.0)).let { w -> DoubleArray(3) { w[it] / w[1] } }
+            val white = Mat.apply(m, doubleArrayOf(1.0, 1.0, 1.0)).let { w ->
+                val g = if (abs(w[1]) > 1e-12) w[1] else 1.0
+                DoubleArray(3) { w[it] / g }
+            }
             Mat.mul(Mat.bradford(white, Mat.D65), m)
         }
         return Mat.mul(Mat.XYZ_TO_SRGB, toD65)

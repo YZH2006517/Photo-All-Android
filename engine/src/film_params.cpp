@@ -78,6 +78,40 @@ bool set_param(FilmParams &params, std::string_view name, float value)
   return false;
 }
 
+static bool lab_root(CustomStock &c, std::string_view name, float value)
+{
+  struct Three
+  {
+    const char *key;
+    float *at;
+    float lo, hi;
+  };
+  const Three three[] = {
+      {"lab width ", c.width, 0.5f, 2.0f},       {"lab dye shift ", c.dye_shift, -40.0f, 40.0f},
+      {"lab dye width ", c.dye_width, 0.5f, 2.0f}, {"lab contrast ", c.contrast, 0.4f, 2.5f},
+      {"lab speed ", c.speed, -1.0f, 1.0f},       {"lab coupler ", c.coupler, 0.0f, 3.0f},
+  };
+  for(const Three &t : three)
+  {
+    const std::string_view key(t.key);
+    if(name.size() != key.size() + 1 || name.substr(0, key.size()) != key) continue;
+    const char ch = name.back();
+    const int k = ch == 'r' || ch == 'c' ? 0 : ch == 'g' || ch == 'm' ? 1 : ch == 'b' || ch == 'y' ? 2 : -1;
+    if(k < 0) return false;
+    t.at[k] = std::clamp(value, t.lo, t.hi);
+    return true;
+  }
+  if(name == "lab mask") c.mask = std::clamp(value, 0.0f, 2.0f);
+  else if(name == "lab latitude") c.latitude = std::clamp(value, 0.5f, 2.0f);
+  else if(name == "lab toe") c.toe = std::clamp(value, 0.4f, 3.0f);
+  else if(name == "lab shoulder") c.shoulder = std::clamp(value, 0.4f, 3.0f);
+  else if(name == "lab dmax") c.dmax = std::clamp(value, 0.5f, 1.5f);
+  else if(name == "lab grain") c.grain = std::clamp(value, 0.25f, 4.0f);
+  else if(name == "lab halation") c.halation = std::clamp(value, 0.0f, 4.0f);
+  else return false;
+  return true;
+}
+
 bool set_stage(Stages &stages, std::string_view name, float value)
 {
   if(name == "stage film") stages.film = value != 0.0f;
@@ -101,11 +135,42 @@ bool set_stage(Stages &stages, std::string_view name, float value)
   else if(name == "stage scan radius") stages.scan_radius = std::clamp(value, 0.3f, 10.0f);
   else if(name == "stage black") stages.black = std::clamp(value, 0.0f, 0.3f);
   else if(name == "stage white") stages.white = std::clamp(value, 0.5f, 2.0f);
+  else if(name == "stage white mode") stages.white_expand = value >= 0.5f;
+  else if(name == "stage clip ev") stages.clip_ev = std::clamp(value, 0.0f, 4.0f);
+  else if(name == "lab base") stages.custom.base = value < 0.0f ? -1 : std::min(static_cast<int>(value + 0.5f), kFilmCount - 1);
+  else if(name == "lab mix") stages.custom.mix = value < 0.0f ? -1 : std::min(static_cast<int>(value + 0.5f), kFilmCount - 1);
+  else if(name == "lab amount") stages.custom.amount = std::clamp(value, 0.0f, 1.0f);
+  else if(name == "lab shift r") stages.custom.shift[0] = std::clamp(value, -40.0f, 40.0f);
+  else if(name == "lab shift g") stages.custom.shift[1] = std::clamp(value, -40.0f, 40.0f);
+  else if(name == "lab shift b") stages.custom.shift[2] = std::clamp(value, -40.0f, 40.0f);
+  else if(lab_root(stages.custom, name, value)) {}
   else return false;
   return true;
 }
 
-FilmParams resolve_auto_balance(const FilmParams &params)
+bool CustomStock::roots() const
+{
+  const CustomStock n;
+  for(int k = 0; k < 3; k++)
+    if(dye_shift[k] != n.dye_shift[k] || dye_width[k] != n.dye_width[k] || contrast[k] != n.contrast[k] ||
+       speed[k] != n.speed[k] || coupler[k] != n.coupler[k])
+      return true;
+  return mask != n.mask || latitude != n.latitude || toe != n.toe || shoulder != n.shoulder || dmax != n.dmax ||
+         grain != n.grain || halation != n.halation;
+}
+
+bool CustomStock::operator==(const CustomStock &o) const
+{
+  for(int k = 0; k < 3; k++)
+    if(shift[k] != o.shift[k] || width[k] != o.width[k] || dye_shift[k] != o.dye_shift[k] ||
+       dye_width[k] != o.dye_width[k] || contrast[k] != o.contrast[k] || speed[k] != o.speed[k] ||
+       coupler[k] != o.coupler[k])
+      return false;
+  return base == o.base && mix == o.mix && amount == o.amount && mask == o.mask && latitude == o.latitude &&
+         toe == o.toe && shoulder == o.shoulder && dmax == o.dmax && grain == o.grain && halation == o.halation;
+}
+
+FilmParams resolve_auto_balance(const FilmParams &params, const CustomStock *custom)
 {
   FilmParams out = params;
   out.film = std::clamp(out.film, 0, kFilmCount - 1);
@@ -122,7 +187,11 @@ FilmParams resolve_auto_balance(const FilmParams &params)
     out.filter_c = out.filter_m = out.filter_y = 0.0f;
     return out;
   }
-  const float *v = wb[film][out.paper];
+  float v[4];
+  for(int i = 0; i < 4; i++) v[i] = wb[film][out.paper][i];
+  // a blended film of the user's own: the two films' fitted packs blended alike
+  if(custom && out.filter_c == kBalanceAuto && custom->base == film && custom->mix >= 0 && custom->amount > 0.0f)
+    for(int i = 0; i < 4; i++) v[i] += (wb[custom->mix][out.paper][i] - v[i]) * custom->amount;
   out.ev_paper += v[0];
   out.filter_c = v[1];
   out.filter_m = v[2];

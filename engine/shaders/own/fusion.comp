@@ -33,13 +33,16 @@ const float kGamma = 1.0 / 2.2;
 
 float luminance(vec3 rgb) { return dot(max(rgb, vec3(0.0)), vec3(0.2627, 0.6780, 0.0593)); } // Rec.2020
 
-vec3 exposures(float y) { return pow(clamp(y * push.exposure.xyz, 0.0, 1.0), vec3(kGamma)); }
+vec3 exposures(float y) { return pow(max(y * push.exposure.xyz, 0.0), vec3(kGamma)); }
 
-// Well-exposedness (Mertens: sigma 0.2 around 0.5), normalised over the three.
+// Well-exposedness (Mertens: sigma 0.2 around 0.5), normalised over the three with
+// max-shift so bright highlights (> 1.0) cleanly select the dark exposure without underflow.
 vec3 weights(vec3 i)
 {
   vec3 d = i - 0.5;
-  vec3 w = exp(-12.5 * d * d) + 1e-6;
+  vec3 e = -12.5 * d * d;
+  float m = max(e.x, max(e.y, e.z));
+  vec3 w = exp(e - m);
   return w / (w.x + w.y + w.z);
 }
 
@@ -92,10 +95,13 @@ void main()
     vec4 rgb = texelFetch(in0, p, 0);
     vec3 i0 = texelFetch(in1, p, 0).rgb;
     float r = dot(weights(i0), i0 - texture(in2, t).rgb) + texture(in3, t).r;
-    float fused = pow(clamp(r, 0.0, 1.0), 1.0 / kGamma);
+    float fused = pow(max(r, 0.0), 1.0 / kGamma);
     float y = luminance(rgb.rgb);
+    // Keep mid grey anchored by push.norm while releasing the scaling back to 1.0 in the
+    // highlights so diffuse white and speculars keep their natural headroom instead of capping.
+    float norm_eff = mix(push.norm, 1.0, smoothstep(0.18, 0.90, push.norm * fused));
     // A pixel's own exposure decides near black, where the ratio is noise over noise.
-    float gain = y > 1e-5 ? push.norm * fused / y : push.norm * push.exposure.y;
+    float gain = y > 1e-5 ? norm_eff * fused / y : push.norm * push.exposure.y;
     gain = clamp(gain, push.min_gain, push.max_gain);
     imageStore(img_out, p, vec4(rgb.rgb * gain, rgb.a));
   }

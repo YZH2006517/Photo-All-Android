@@ -24,7 +24,7 @@ set(SPV_FILES "")
 foreach(kernel setup dirlut fast expose develop halin halout scatter negprint)
   list(APPEND KERNEL_SOURCES "${VKDT_SHADERS}/filmsim/${kernel}.comp")
 endforeach()
-foreach(kernel blur downsample decode encode raw fusion chroma flashmix flashfrac flashwb diffpick diffuse finish)
+foreach(kernel blur downsample decode encode encode16 raw fusion chroma flashmix flashfrac flashwb diffpick diffuse finish)
   list(APPEND KERNEL_SOURCES "${OWN_SHADERS}/${kernel}.comp")
 endforeach()
 # raw denoise, adapted from vkdt (see shaders/denoise/README.md)
@@ -67,13 +67,19 @@ add_custom_command(
   COMMENT "embedding SPIR-V"
   VERBATIM)
 
-# ---- LibRaw: camera RAW files that are not DNG (CDDL 1.0, see libraw/README.md) -----
-file(GLOB_RECURSE LIBRAW_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libraw/src/*.cpp")
+# ---- LibRaw 0.23: camera RAW files (Nikon NEF/HE, Canon CR3, Sony ARW, Fuji RAF, X3F, Deflate DNG) -----
+file(GLOB LIBRAW_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/libraw/src/*.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/libraw/src/*/*.cpp")
 # the *_ph.cpp placeholders are not part of LibRaw's own build (its Makefile leaves them out)
 list(FILTER LIBRAW_SOURCES EXCLUDE REGEX "_ph\\.cpp$")
 add_library(libraw_engine STATIC ${LIBRAW_SOURCES})
 target_include_directories(libraw_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/libraw")
-target_compile_definitions(libraw_engine PUBLIC LIBRAW_NODLL PRIVATE LIBRAW_NOTHREADS)
+target_compile_definitions(libraw_engine PUBLIC LIBRAW_NODLL PRIVATE LIBRAW_NOTHREADS NO_LCMS NO_JASPER USE_X3FTOOLS)
+if(ANDROID)
+  target_compile_definitions(libraw_engine PRIVATE USE_ZLIB)
+  target_link_libraries(libraw_engine PUBLIC z)
+endif()
 if(MSVC)
   target_compile_definitions(libraw_engine PRIVATE _CRT_SECURE_NO_WARNINGS)
   target_compile_options(libraw_engine PRIVATE /w /O2 /utf-8)
@@ -124,7 +130,7 @@ add_library(filmengine_core STATIC
   "${SHADER_CPP}")
 target_include_directories(filmengine_core PUBLIC src PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_definitions(filmengine_core PUBLIC VK_NO_PROTOTYPES)
-target_link_libraries(filmengine_core PRIVATE libraw_engine)
+target_link_libraries(filmengine_core PUBLIC libraw_engine)
 if(FILMENGINE_JXL)
   target_link_libraries(filmengine_core PRIVATE jxl_dec jxl_threads)
   target_compile_definitions(filmengine_core PRIVATE FILMENGINE_JXL=1)

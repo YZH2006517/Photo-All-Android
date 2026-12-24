@@ -10,7 +10,7 @@ layout(push_constant) uniform push_t
   vec4  black;     // per 2x2 position (x&1) + 2*(y&1)
   vec4  wb_white;  // rgb multipliers, w = white level
   vec4  row0;      // balanced camera -> Rec.2020 rows; row0.w = exposure gain
-  vec4  row1;
+  vec4  row1;      // row1.w = clip_gain (2^"stage clip ev", 1 = none)
   vec4  row2;
   ivec4 cfa;       // colour index per 2x2 position
   vec4  map;       // gain map origin x, y and spacing x, y relative to the image size
@@ -33,16 +33,15 @@ float gain_at(ivec2 p, int position)
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-// Normalised, shading-corrected, white-balanced sensor value, clipped at the
-// lowest channel saturation so blown highlights stay neutral.
+// Normalised, shading-corrected, white-balanced sensor value preserving full sensor headroom
+// (clamped only at the sensor ADC ceiling before WB/gain, matching iOS kernel_raw).
 float v(ivec2 p)
 {
   p = clamp(p, ivec2(0), size - 1);
   int position = (p.x & 1) + 2 * (p.y & 1);
   float black = push.black[position];
-  float x = (float(texelFetch(img_cfa, p, 0).r) - black) / (push.wb_white.w - black);
-  x *= gain_at(p, position) * push.wb_white[push.cfa[position]];
-  return clamp(x, 0.0, 1.0);
+  float s = clamp((float(texelFetch(img_cfa, p, 0).r) - black) / max(push.wb_white.w - black, 1.0), 0.0, 1.0);
+  return s * gain_at(p, position) * push.wb_white[push.cfa[position]];
 }
 
 int colour(ivec2 p) { return push.cfa[(p.x & 1) + 2 * (p.y & 1)]; }
@@ -73,7 +72,42 @@ void main()
     float vertical = (5.0 * c0 - (nn + ss) - diag + 0.5 * (ee + ww) + 4.0 * (n + s)) / 8.0;
     rgb = colour(p + ivec2(1, 0)) == 0 ? vec3(horizontal, c0, vertical) : vec3(vertical, c0, horizontal);
   }
-  rgb = max(rgb, vec3(0.0));
+  // Per-channel physical sensor saturation ceiling at pixel p (accounts for WB + lens shading gain).
+  float g_ch[3] = float[3](0.0, 0.0, 0.0);
+  float g_cnt[3] = float[3](0.0, 0.0, 0.0);
+  for(int pos = 0; pos < 4; pos++)
+  {
+    int c = push.cfa[pos];
+    g_ch[c] += gain_at(p, pos);
+    g_cnt[c] += 1.0;
+  }
+  vec3 ceil_rgb = vec3(
+      (g_cnt[0] > 0.0 ? g_ch[0] / g_cnt[0] : 1.0) * push.wb_white.r,
+      (g_cnt[1] > 0.0 ? g_ch[1] / g_cnt[1] : 1.0) * push.wb_white.g,
+      (g_cnt[2] > 0.0 ? g_ch[2] / g_cnt[2] : 1.0) * push.wb_white.b);
+  rgb = clamp(rgb, vec3(0.0), ceil_rgb);
+
+  // Smooth highlight reconstruction when one or more sensor channels reach saturation (matches iOS kernel_raw):
+  // preserves unclipped colored highlights (max_sat < 0.95) and smoothly lifts clipped channels toward hi.
+  vec3 sat = rgb / max(ceil_rgb, vec3(1e-4));
+  float max_sat = max(sat.r, max(sat.g, sat.b));
+  if(max_sat > 0.95)
+  {
+    float hi = max(rgb.r, max(rgb.g, rgb.b));
+    float t = smoothstep(0.95, 1.0, max_sat);
+    vec3 ch_t = smoothstep(0.92, 1.0, sat);
+    rgb = mix(rgb, vec3(hi), max(ch_t, vec3(t * t)));
+  }
+
+  // 过曝光源补偿 ("stage clip ev"): give truly sensor-saturated pixels (max_sat 0.97..1.0) extra stops
+  // of real light energy so halation / scatter / diffusion respond as to a physical light source.
+  float clip_gain = push.row1.w;
+  if(clip_gain > 1.0)
+  {
+    float tt = smoothstep(0.97, 1.0, max_sat);
+    rgb *= 1.0 + (clip_gain - 1.0) * tt * tt;
+  }
+
   vec3 out_rgb = vec3(dot(push.row0.xyz, rgb), dot(push.row1.xyz, rgb), dot(push.row2.xyz, rgb));
   imageStore(img_out, p, vec4(max(out_rgb * push.row0.w, vec3(0.0)), 1.0));
 }
