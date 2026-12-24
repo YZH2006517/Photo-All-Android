@@ -27,7 +27,6 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import org.photoall.film.engine.DevelopOptions
 import org.photoall.film.engine.FilmEngine
@@ -94,7 +93,7 @@ class TuneActivity : ComponentActivity() {
     private var proPanel: SettingsPanel? = null
     private val proOpen = mutableSetOf<String>()
 
-    private val pickImage = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let { load(it) } }
+    private val pickImage = registerForActivityResult(org.photoall.film.collage.PhotoPickerActivity.One()) { uri -> uri?.let { load(it) } }
     private val pickFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { load(it) } }
 
     private val dp get() = resources.displayMetrics.density
@@ -281,7 +280,7 @@ class TuneActivity : ComponentActivity() {
     }
 
     private fun sourceChoices(): List<Pair<String, () -> Unit>> = listOf(
-        "相册选图" to { runCatching { pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }; Unit },
+        "相册选图" to { runCatching { pickImage.launch("选择照片") }; Unit },
         "选 RAW 文件" to { runCatching { pickFile.launch(arrayOf("image/*", "application/octet-stream")) }; Unit },
         "主摄拍一张 RAW" to { setResult(RESULT_SHOOT); finish() },
     )

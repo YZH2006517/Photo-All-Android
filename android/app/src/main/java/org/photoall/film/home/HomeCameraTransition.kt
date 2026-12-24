@@ -5,8 +5,6 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.view.View
 import android.widget.Toast
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import org.photoall.film.archive.ArchiveGlass
 import org.photoall.film.archive.ArchiveTools
 import org.photoall.film.camera.CameraActivity
@@ -65,7 +63,7 @@ internal fun HomeActivity.openFrameStudio() {
     if (latest != null) {
         org.photoall.film.ui.PageMotion.start(this, studio.photoall.platform.Workspace.intent(this, "frame", latest, null, false))
     } else {
-        pickForFrame.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        pickForFrame.launch("选一张照片装框")
     }
 }
 

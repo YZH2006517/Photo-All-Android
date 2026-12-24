@@ -22,7 +22,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
 import org.photoall.film.camera.CameraActivity
@@ -72,7 +71,7 @@ class ArchiveActivity : ComponentActivity() {
     private val guideOutlineState = ArchiveOutlineIndex.State()
     private var pendingPhotoPick: ((Uri) -> Unit)? = null
 
-    private val photoPickerLauncher = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+    private val photoPickerLauncher = registerForActivityResult(org.photoall.film.collage.PhotoPickerActivity.One()) { uri ->
         val cb = pendingPhotoPick
         pendingPhotoPick = null
         if (uri != null) cb?.invoke(uri)
@@ -81,10 +80,10 @@ class ArchiveActivity : ComponentActivity() {
     private fun pickAlbumPhoto(onPicked: (Uri) -> Unit) {
         pendingPhotoPick = onPicked
         runCatching {
-            photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            photoPickerLauncher.launch("选择照片")
         }.onFailure {
             pendingPhotoPick = null
-            showToast("当前设备无法打开系统选图器")
+            showToast("打不开选图页")
         }
     }
 
