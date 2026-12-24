@@ -155,15 +155,12 @@ public final class Studio extends Activity {
         String[] kinds=cfg.getAcceptTypes();if(kinds.length==1&&kinds[0].equals("image/*"))pick.setType("image/*");
         pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,cfg.getMode()==FileChooserParams.MODE_OPEN_MULTIPLE);
         boolean prefer=albumUntil>SystemClock.elapsedRealtime();albumUntil=0;
-        if(prefer && Build.VERSION.SDK_INT>=33 && "image/*".equals(pick.getType())){
-          Intent album=new Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*");
-          if(cfg.getMode()==FileChooserParams.MODE_OPEN_MULTIPLE&&albumLimit>=2){
-            album.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX,Math.min(albumLimit,MediaStore.getPickImagesMaxLimit()));
-            if(Build.VERSION.SDK_INT>=35)album.putExtra(MediaStore.EXTRA_PICK_IMAGES_IN_ORDER,true);
-          }
+        if(prefer && "image/*".equals(pick.getType())){
+          // the app's own photo page, not the system's picker
+          int most=cfg.getMode()==FileChooserParams.MODE_OPEN_MULTIPLE?albumLimit:1;
           try {
-            startActivityForResult(album,25);Log.i(log,"Atelier media gallery request");return true;
-          } catch(ActivityNotFoundException | SecurityException absent){Log.i(log,"Atelier photo picker unavailable; using Files");}
+            startActivityForResult(org.photoall.film.collage.PhotoPickerActivity.forTool(Studio.this,"选择照片",most),25);Log.i(log,"Atelier album request");return true;
+          } catch(ActivityNotFoundException | SecurityException absent){Log.i(log,"Atelier album unavailable; using Files");}
         }
         try{startActivityForResult(pick,25);Log.i(log,"Atelier media document request");}catch(ActivityNotFoundException x){picker.onReceiveValue(null);picker=null;}
         return true;
@@ -248,7 +245,7 @@ public final class Studio extends Activity {
     ArrayList<Uri> found=new ArrayList<>();if(result==RESULT_OK&&data!=null){
       ClipData d=data.getClipData();
       if(d!=null)for(int j=0;j<Math.min(d.getItemCount(),48);j++)found.add(d.getItemAt(j).getUri());
-      else if(data.getData()!=null)found.add(data.getData());
+      else found.addAll(org.photoall.film.collage.PhotoPickerActivity.picked(data));
     }
     found.removeIf(u -> u==null||!"content".equals(u.getScheme()));
     if(sourceChooser){

@@ -33,7 +33,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import org.photoall.film.archive.ArchiveActivity
 import org.photoall.film.archive.ArchiveCanisterView
@@ -183,11 +182,11 @@ class HomeActivity : ComponentActivity() {
         if (r.resultCode == TuneActivity.RESULT_SHOOT) shootFor(CameraActivity.RAW_FOR_TUNE)
     }
 
-    internal val pickForFrame = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+    internal val pickForFrame = registerForActivityResult(org.photoall.film.collage.PhotoPickerActivity.One()) { uri ->
         uri?.let { org.photoall.film.ui.PageMotion.start(this, studio.photoall.platform.Workspace.intent(this, "frame", it, null, false)) }
     }
 
-    private val toolPhotoPicker = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+    private val toolPhotoPicker = registerForActivityResult(org.photoall.film.collage.PhotoPickerActivity.One()) { uri ->
         val cb = pendingToolPhotoPick
         pendingToolPhotoPick = null
         if (uri != null) cb?.invoke(uri)
@@ -196,10 +195,10 @@ class HomeActivity : ComponentActivity() {
     internal fun pickAlbumPhoto(onPicked: (Uri) -> Unit) {
         pendingToolPhotoPick = onPicked
         runCatching {
-            toolPhotoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            toolPhotoPicker.launch("选择照片")
         }.onFailure {
             pendingToolPhotoPick = null
-            Toast.makeText(this, "当前设备无法打开系统选图器", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "打不开选图页", Toast.LENGTH_SHORT).show()
         }
     }
 

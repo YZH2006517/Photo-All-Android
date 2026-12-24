@@ -121,6 +121,9 @@ class PhotoPickerActivity : Activity() {
         paintDone()
         paintTabs()
         load()
+        // the first time here without leave to read the phone's photos: ask at once
+        if (savedInstanceState == null && source == Source.ALL && access() == Access.NONE &&
+            !getSharedPreferences("picker", MODE_PRIVATE).getBoolean("read_asked", false)) askToRead()
     }
 
     override fun onDestroy() { loader.shutdownNow(); super.onDestroy() }
@@ -287,6 +290,12 @@ class PhotoPickerActivity : Activity() {
         }
     }
 
+    /** One photo through this screen, in place of the system's picker; launched with the title. */
+    class One : androidx.activity.result.contract.ActivityResultContract<String, Uri?>() {
+        override fun createIntent(context: Context, input: String) = forTool(context, input)
+        override fun parseResult(resultCode: Int, intent: Intent?): Uri? = if (resultCode == RESULT_OK) uriOf(intent) else null
+    }
+
     companion object {
         const val EXTRA_TITLE = "title"
         const val EXTRA_ALL = "all-albums"
@@ -297,7 +306,21 @@ class PhotoPickerActivity : Activity() {
 
         fun intent(context: Context, title: String = "选择照片") = Intent(context, PhotoPickerActivity::class.java).putExtra(EXTRA_TITLE, title)
 
+        /**
+         * For the tools (修图, LUT, 边框, 拼图, 调参台…): opens on every photo until the user has
+         * picked a side of their own, then on the one last used. [most] > 1: several, with 完成.
+         */
+        @JvmStatic @JvmOverloads
+        fun forTool(context: Context, title: String = "选择照片", most: Int = 1) = intent(context, title).apply {
+            if (!context.getSharedPreferences("picker", MODE_PRIVATE).contains("source")) putExtra(EXTRA_ALL, true)
+            if (most > 1) putExtra(EXTRA_MOST, most)
+        }
+
         fun uriOf(data: Intent?): Uri? = data?.data
+
+        /** What came back, one photo or several, in the order they were tapped. */
+        @JvmStatic
+        fun picked(data: Intent?): List<Uri> = urisOf(data).ifEmpty { listOfNotNull(uriOf(data)) }
 
         /** Up to [most] photos at once, handed back with 完成 ([urisOf]). */
         fun multiple(context: Context, title: String, most: Int) = intent(context, title).putExtra(EXTRA_MOST, most)
