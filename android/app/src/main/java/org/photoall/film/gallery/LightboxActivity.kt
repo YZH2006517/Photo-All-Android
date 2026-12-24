@@ -714,7 +714,7 @@ class LightboxActivity : Activity() {
 
     // ===== rolls =============================================================================
 
-    private fun key(p: Photos.Photo) = "${p.uri}#${p.bytes}"
+    private fun key(p: Photos.Photo) = Photos.key(p)
 
     private fun reload() {
         val tk = tetherKind
@@ -774,12 +774,13 @@ class LightboxActivity : Activity() {
         if (rollIndex !in rolls.indices) rollIndex = rolls.lastIndex // the newest roll first
         val shown = table.frames
         val roll = shownRoll() ?: return
-        if (shown.size == roll.size && shown.map { it.photo.name } == roll.map { it.name }) {
+        val turned = roll.any { p -> frameKeys[p.uri]?.let { it != key(p) } == true }
+        if (!turned && shown.size == roll.size && shown.map { it.photo.name } == roll.map { it.name }) {
             // the same frames: only their records changed (a favourite, say)
             for ((f, p) in shown.zip(roll)) f.photo = p
             table.refresh()
             updateShelf(); updateLabels()
-        } else showRoll(rollIndex, intro = true)
+        } else showRoll(rollIndex, intro = !turned)
     }
 
     // ===== the tour ===========================================================================
@@ -832,6 +833,9 @@ class LightboxActivity : Activity() {
         c.start()
     }
 
+    /** Each photo as it lay on the table last: one turned since is dealt again in its new shape. */
+    private val frameKeys = HashMap<android.net.Uri, String>()
+
     private fun showRoll(index: Int, intro: Boolean) {
         if (index !in rolls.indices) return
         if (index != rollIndex && !pickedMode) saveLayout()
@@ -851,6 +855,7 @@ class LightboxActivity : Activity() {
                     val pr = probes[key(p)]
                     LightTable.Frame(p, i + 1, pr?.aspect ?: 0.75f, pr?.orientation ?: 1).also { it.bitmap = cache.get(key(p)) }
                 }
+                for (p in roll) frameKeys[p.uri] = key(p)
                 place(frames)
                 val view = layoutPrefs.getString(viewKey(roll.first().name), null)
                     ?.split(',')?.mapNotNull { it.toFloatOrNull() }?.takeIf { it.size == 3 }?.toFloatArray()

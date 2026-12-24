@@ -460,12 +460,12 @@ object LutPickerSheet {
             val fav = LutCatalog.favourites(activity)
             val q = query.lowercase()
             val list: List<LutCatalog.Lut?> = if (q.isNotEmpty()) {
-                LutCatalog.all.filter { it.label.lowercase().contains(q) || it.group.lowercase().contains(q) }
+                LutCatalog.listed.filter { it.label.lowercase().contains(q) || it.group.lowercase().contains(q) }
             } else when (group) {
                 FAVOURITES -> LutCatalog.all.filter { it.id in fav }
                 RECENT -> LutCatalog.recent(activity).mapNotNull { LutCatalog.find(it) }
-                ALL -> listOf<LutCatalog.Lut?>(null) + LutCatalog.all
-                else -> LutCatalog.all.filter { it.group == group }
+                ALL -> listOf<LutCatalog.Lut?>(null) + LutCatalog.listed
+                else -> LutCatalog.listed.filter { it.group == group }
             }
             shown = list
             emptyNote.text = when {

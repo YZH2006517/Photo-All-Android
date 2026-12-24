@@ -21,6 +21,17 @@ public final class Studio extends Activity {
   private EditorInsetFrame root;
   private Workspace workspace;
   private final Map<String,Uri> linked=new HashMap<>();
+  /** Every photo handed to the page, by the path it came under: the theme papers are drawn natively. */
+  private final Map<String,Uri> handed=new HashMap<>();
+  private Uri handed(String key){synchronized(handed){return handed.get(key);}}
+  private WebResourceResponse themeSheet(Uri request){
+    Uri photo=handed(request.getQueryParameter("photo"));
+    if(photo!=null&&"frame".equals(workspace.tool))try{
+      byte[] jpeg=org.photoall.film.gallery.ThemeFrames.thumb(this,photo,workspace.name(photo),request.getLastPathSegment());
+      if(jpeg!=null)return new WebResourceResponse("image/jpeg",null,200,"OK",Collections.singletonMap("Cache-Control","no-store"),new ByteArrayInputStream(jpeg));
+    }catch(Exception|OutOfMemoryError failed){Log.i("PhotoSuite","Theme sheet failed: "+failed.getClass().getSimpleName());}
+    return new WebResourceResponse("text/plain","UTF-8",404,"Not found",Collections.emptyMap(),new ByteArrayInputStream(new byte[0]));
+  }
   private WebResourceResponse link(String path){
     Uri uri;
     synchronized(linked){uri=linked.remove(path);}
@@ -174,6 +185,13 @@ public final class Studio extends Activity {
         Uri u=req.getUrl();String path=u.getPath();
         if(isOrigin(u)&&path!=null&&path.startsWith("/")&&!path.contains("..")&&!path.contains("\\")){
           if(path.startsWith("/workspace-photo/"))return link(path);
+          if(path.startsWith("/theme-sheet/"))return themeSheet(u);
+          if(path.equals("/luts.json")||path.equals("/lut-table")){
+            // the app's LUT library, for the editor's presets
+            byte[] data=path.equals("/luts.json")?org.photoall.film.settings.StudioLuts.listJson(Studio.this):org.photoall.film.settings.StudioLuts.table(Studio.this,u.getQueryParameter("id"));
+            if(data!=null)return new WebResourceResponse(path.equals("/luts.json")?"application/json":"application/octet-stream",path.equals("/luts.json")?"UTF-8":null,200,"OK",Collections.singletonMap("Cache-Control","no-store"),new ByteArrayInputStream(data));
+            return new WebResourceResponse("text/plain","UTF-8",404,"Not found",Collections.emptyMap(),new ByteArrayInputStream(new byte[0]));
+          }
           if(path.startsWith("/image-band/"))return bandRequest(path);
           if(path.startsWith("/picked-document/"))return takeUserSelection(path);
           if(path.startsWith("/heif-preview/"))return takePreview(path);
@@ -241,6 +259,7 @@ public final class Studio extends Activity {
   }
   @Override public void onActivityResult(int request,int result,Intent data){
     super.onActivityResult(request,result,data);
+    if(request==26&&result==RESULT_OK&&data!=null&&data.getData()!=null)workspace.noteResult(data.getData(),"image/jpeg",null);
     if(request!=25 || picker==null)return;
     ArrayList<Uri> found=new ArrayList<>();if(result==RESULT_OK&&data!=null){
       ClipData d=data.getClipData();
@@ -258,6 +277,7 @@ public final class Studio extends Activity {
       for(Uri uri:found){
         String key="/picked-document/"+UUID.randomUUID();
         selectable.add(key);picked.put(key,uri);
+        synchronized(handed){handed.put(key,uri);}
       }
     }
     picker.onReceiveValue(found.isEmpty()?null:found.toArray(new Uri[0]));picker=null;
@@ -267,6 +287,8 @@ public final class Studio extends Activity {
     synchronized(ports){for(Port port:ports.values())port.close();ports.clear();}
     synchronized(picked){picked.clear();selectable.clear();sourceCandidate=Collections.emptyList();}
     synchronized(linked){linked.clear();}
+    synchronized(handed){handed.clear();}
+    if("frame".equals(workspace.tool))org.photoall.film.gallery.ThemeFrames.forget();
     synchronized(decodes){for(File item:decodes.values())item.delete();decodes.clear();}
     if(cameraGrant!=null){cameraGrant.deny();cameraGrant=null;}
     if(picker!=null)picker.onReceiveValue(null);
@@ -335,6 +357,7 @@ public final class Studio extends Activity {
         for(Uri u:sources)try{
           String key="/workspace-photo/"+UUID.randomUUID();
           linked.put(key,u);
+          synchronized(handed){handed.put(key,u);}
           response.put(new JSONObject().put("path",key).put("name",workspace.name(u)).put("type",workspace.mime(u)));
         }catch(JSONException ignored){}
       }
@@ -352,6 +375,21 @@ public final class Studio extends Activity {
     @JavascriptInterface public void openStudio(String tool,boolean usePrint){
       if(!Workspace.known(tool))return;
       runOnUiThread(()->{if(!isFinishing())workspace.forward(tool,usePrint);});
+    }
+    /** The label of the cartridge one of the page's photos was shot on, for the 3D model. */
+    @JavascriptInterface public String cartridgeLabel(String photo){
+      Uri u=handed(photo);
+      if(u==null||!"frame".equals(workspace.tool))return "";
+      try{return org.photoall.film.gallery.ThemeFrames.label(Studio.this,u,workspace.name(u));}catch(Exception unknown){return "";}
+    }
+    /** The border page on one of the page's own photos, with a camera theme's paper put on. */
+    @JavascriptInterface public boolean openThemeFrame(String photo,String theme){
+      Uri u=handed(photo);
+      if(u==null||!"frame".equals(workspace.tool))return false;
+      Intent page=org.photoall.film.gallery.ThemeFrames.open(Studio.this,u,workspace.name(u),theme,workspace.privateProject,workspace.customFolder);
+      if(page==null)return false;
+      runOnUiThread(()->{if(!closing&&!isFinishing())startActivityForResult(page,26);});
+      return true;
     }
     @JavascriptInterface public void returnHome(){runOnUiThread(Studio.this::finish);}
     @JavascriptInterface public void activateCameraLut(){

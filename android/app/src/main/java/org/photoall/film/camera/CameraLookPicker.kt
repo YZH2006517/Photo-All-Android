@@ -288,11 +288,11 @@ internal fun CameraActivity.fillPicker(animate: Boolean) {
         else -> {
             // 收藏 first (after 无 LUT), then every LUT in its family (the kept ones again there)
             val kept = (1 until LutLibrary.count).filter { LutLibrary.isFavourite(this, it) }
-            val order = intArrayOf(0) + kept.toIntArray() + (1 until LutLibrary.count).toList().toIntArray()
+            val chosen = if (store.flag(Settings.LUT_ON)) chosenLut() else 0
+            val order = intArrayOf(0) + kept.toIntArray() + LutLibrary.listed(this, chosen).toIntArray()
             pickerLut = order
             pickerKept = kept.size
             val keptSet = kept.toSet()
-            val chosen = if (store.flag(Settings.LUT_ON)) chosenLut() else 0
             order.map { i ->
                 LookPicker.Item(LutLibrary.name(i), kept = i in keptSet) { c -> Swatch(c).apply { show(if (i == 0) Swatch.Kind.NONE else Swatch.Kind.LUT, LutLibrary.name(i)) } }
             // the look in its own family (as positionOf): kept, it stays where it was, the
@@ -734,19 +734,127 @@ internal fun CameraActivity.syncExposureBlocks(animate: Boolean = true) {
 }
 
 /**
- * The EV ruler stays out under the controls whenever it fits: in the height left empty
- * there, or by letting the viewfinder give up at most a seventh of its height (a tall
- * screen at a large display size has no band to spare). Decided on the height without
- * the ruler, so showing it does not flip the decision back.
+ * The height kept free under the controls for the folded-away EV ruler (both kinds: automatic and
+ * manual), so that opening it moves neither the viewfinder nor the shutter. A short screen keeps
+ * the room for the picture instead; there the picture gives way while the ruler is out.
  */
-internal fun CameraActivity.pinDial(spare: Int, finder: Int) {
-    val dial = listOf(dialRow, manualRow).filter { it.visibility == View.VISIBLE }.sumOf { it.height + dp(4) }
-    val short = dp(48) - spare - dial
-    val room = short <= 0 || short <= (finder + dial) / 7
-    if (room == dialPinned) return
-    dialPinned = room
-    main.post { updateLabels() }
+internal fun CameraActivity.dialRoom(width: Int): Int {
+    val shelf = dialShelf ?: return 0
+    val card = cardZoom ?: return 0
+    val lp = shelf.layoutParams as LinearLayout.LayoutParams
+    val taken = lp.height + lp.topMargin + card.shown - dp(CARD_HEIGHT)
+    return maxOf(0, dialHeight(width - controls.paddingLeft - controls.paddingRight) + dp(4) - taken)
 }
+
+/** How far (dp) the keys' row reaches up over the free height above it, for the keys at their largest. */
+internal const val KEYS_REACH = 32
+internal const val CARD_HEIGHT = 56 // dp, with the exposure bar out
+
+/** From [folded] (the exposure bar away) to [out]. */
+private fun between(folded: Float, out: Float, t: Float) = folded + (out - folded) * t
+
+/**
+ * The lower part of the portrait screen in its two shapes, and everything between them. The
+ * exposure bar folded away: the film card and 曝光 taller and larger, the shutter large and high,
+ * the album and the tools larger and further apart. The bar out: all of it draws together and the
+ * bar comes out from under the card. One value moves the lot, so nothing runs ahead of the rest;
+ * the viewfinder keeps its size and place ([dialRoom] gives back what the card and the bar take).
+ */
+internal fun CameraActivity.placeKeys(animate: Boolean) {
+    val row = keysRow ?: return
+    val card = cardZoom ?: return
+    val shelf = dialShelf ?: return
+    val to = if (evOpen) 1f else 0f
+    fun put(t: Float) {
+        keysAt = t
+        card.set(between(1.15f, 1f, t), between(dp(60).toFloat(), dp(CARD_HEIGHT).toFloat(), t).roundToInt())
+        // the keys' cells move, not the keys: their own size and turn belong to a press and to
+        // the way the phone is held
+        for (i in 0 until row.childCount) row.getChildAt(i).apply {
+            val size = between(if (i == 1) 1.24f else 1.18f, 1f, t)
+            scaleX = size; scaleY = size
+            translationX = between(dp(5).toFloat(), 0f, t) * (i - 1)
+            translationY = between(-dp(13).toFloat(), 0f, t)
+        }
+        val out = t.coerceIn(0f, 1f)
+        val lp = shelf.layoutParams as LinearLayout.LayoutParams
+        val full = if (out > 0f) dialHeight(shelf.width) else 0
+        lp.height = (full * out).roundToInt()
+        lp.topMargin = (dp(4) * out).roundToInt()
+        shelf.layoutParams = lp
+        for (v in listOf(dialRow, manualRow)) {
+            v.alpha = ((out - 0.25f) / 0.6f).coerceIn(0f, 1f)
+            v.translationY = -dp(14) * (1f - out)
+        }
+    }
+    if (!animate) { keysMove?.cancel(); keysMove = null; put(to); showDial(); return }
+    if (keysMove != null) { if (keysMoveTo == to) return } else if (keysAt == to) return
+    keysMove?.cancel()
+    keysMoveTo = to
+    keysMove = android.animation.ValueAnimator.ofFloat(keysAt, to).apply {
+        // out briskly; back with a small spring
+        duration = if (evOpen) 340 else 440
+        interpolator = if (evOpen) android.view.animation.PathInterpolator(0.3f, 0f, 0.1f, 1f)
+            else android.view.animation.PathInterpolator(0.25f, 1.25f, 0.45f, 1f)
+        addUpdateListener { put(it.animatedValue as Float) }
+        addListener(object : android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: android.animation.Animator) {
+                if (keysMove === animation) { keysMove = null; showDial() }
+            }
+        })
+        start()
+    }
+    showDial()
+}
+
+/** Which of the two exposure bars is there: while it folds away, until it is gone. */
+internal fun CameraActivity.showDial() {
+    val manual = store.flag(Settings.MANUAL)
+    val there = evOpen || (dialShelf != null && keysMove != null)
+    dialRow.visibility = if (!manual && there) View.VISIBLE else View.GONE
+    manualRow.visibility = if (manual && there) View.VISIBLE else View.GONE
+}
+
+/** The taller of the two exposure bars, in a row [width] wide. */
+private fun CameraActivity.dialHeight(width: Int): Int {
+    val w = View.MeasureSpec.makeMeasureSpec(maxOf(0, width), View.MeasureSpec.EXACTLY)
+    val any = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+    return listOf(dialRow, manualRow).maxOf { it.measure(w, any); it.measuredHeight }
+}
+
+/** One child at the full width, drawn [zoom] times its size: laid out narrower, so its ends stay where they are. */
+internal class Zoomed(context: android.content.Context, private val child: View) : android.view.ViewGroup(context) {
+    private var zoom = 1f
+    private var tall = 0
+
+    init { clipChildren = false; addView(child) }
+
+    /** [height] is the child's own, before [zoom]. */
+    fun set(zoom: Float, height: Int) {
+        if (zoom == this.zoom && height == tall) return
+        this.zoom = zoom; tall = height
+        requestLayout()
+    }
+
+    val shown: Int get() = (tall * zoom).roundToInt()
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = View.MeasureSpec.getSize(widthMeasureSpec)
+        child.measure(View.MeasureSpec.makeMeasureSpec((w / zoom).roundToInt(), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(tall, View.MeasureSpec.EXACTLY))
+        setMeasuredDimension(w, shown)
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        child.pivotX = 0f; child.pivotY = 0f
+        child.scaleX = zoom; child.scaleY = zoom
+        child.layout(0, 0, child.measuredWidth, child.measuredHeight)
+    }
+}
+
+/** Less than 1.9 times as high as it is wide (16:9 and the like). */
+internal fun CameraActivity.shortScreen(): Boolean =
+    windowManager.currentWindowMetrics.bounds.let { it.height() < it.width() * 1.9f }
 
 /**
  * Flash and HDR on the left; the frame counter and settings on the right. The middle
@@ -817,6 +925,7 @@ internal fun CameraActivity.fillControlsNow(landscape: Boolean) {
     val shared = listOf(status, modeLabel, recipeCard, evButton, dialRow, manualRow, mfRow)
     for (v in shared) (v.parent as? android.view.ViewGroup)?.removeView(v)
     controls.removeAllViews()
+    cardZoom = null; dialShelf = null
     if (landscape) return // the camera body holds them
     controls.setPadding(dp(if (landscape) 6 else 16), dp(Space.XS), dp(if (landscape) 6 else 16), dp(Space.XS))
     controls.apply {
@@ -824,12 +933,25 @@ internal fun CameraActivity.fillControlsNow(landscape: Boolean) {
             addView(gridRow(cell(status, 1f), height = dp(24)))
             addView(gridRow(cell(modeLabel, 1f), height = dp(24)))
         } else addView(gridRow(cell(status, 1f), cell(modeLabel, 1f), height = dp(24)))
-        addView(LinearLayout(this@fillControlsNow).apply {
+        val card = Zoomed(this@fillControlsNow, LinearLayout(this@fillControlsNow).apply {
             addView(recipeCard, LinearLayout.LayoutParams(0, -1, 1f))
             addView(evButton, LinearLayout.LayoutParams(dp(if (landscape) 72 else 84), -1).apply { marginStart = dp(8) })
-        }, LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(4); bottomMargin = dp(4) })
-        addView(dialRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-        addView(manualRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        }).apply { set(1f, dp(CARD_HEIGHT)) }
+        addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4); bottomMargin = dp(4) })
+        for (v in listOf(dialRow, manualRow)) { v.alpha = 1f; v.translationY = 0f }
+        if (shutterHigh() || shortScreen()) {
+            // the bar at the foot of the screen, or the picture giving way for it: its own movement
+            cardZoom = null; dialShelf = null
+            addView(dialRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+            addView(manualRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        } else {
+            cardZoom = card
+            dialShelf = android.widget.FrameLayout(this@fillControlsNow).apply {
+                addView(dialRow, android.widget.FrameLayout.LayoutParams(-1, -2))
+                addView(manualRow, android.widget.FrameLayout.LayoutParams(-1, -2))
+            }
+            addView(dialShelf, LinearLayout.LayoutParams(-1, 0))
+        }
         addView(mfRow)
     }
 }

@@ -22,7 +22,7 @@ import org.photoall.film.ui.Style
 
 /**
  * 更新内容: what this version brought, as a unified Liquid Glass upgrade sheet.
- * Shown directly from Settings ("V0.5.0 更新内容") or when cold-starting straight into Camera.
+ * Shown directly from Settings ("V0.5.1 更新内容") or when cold-starting straight into Camera.
  * Home cold-start presents the exact same [CHANGES] through [org.photoall.film.home.LaunchIntro].
  */
 class WhatsNewActivity : Activity() {
@@ -320,7 +320,7 @@ class WhatsNewActivity : Activity() {
     }
 
     companion object {
-        const val VERSION = "0.5.0"
+        const val VERSION = "0.5.1"
 
         /** Opened with no window animation: the page makes its own entrance over the screen it opens on. */
         fun open(from: Activity) {
@@ -368,6 +368,12 @@ class WhatsNewActivity : Activity() {
         val CHANGES get() = if (org.photoall.film.ui.Christmas.open) listOf(CHRISTMAS) + ALL else ALL
 
         private val ALL = listOf(
+            Change(
+                "0.5.1 边框、LUT 与导出",
+                "主题边框与胶卷暗盒回归 · 修图预设可用 LUT · 16 位导出",
+                true,
+                listOf("主题边框", "修图 LUT", "16 位导出"),
+            ),
             Change(
                 "全新液态玻璃暗房主页",
                 "Liquid Glass 视觉重构 · 自定义首页与暗房工作台",

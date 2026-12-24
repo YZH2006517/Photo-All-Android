@@ -407,6 +407,14 @@ class CameraActivity : ComponentActivity() {
     internal lateinit var dialRow: LinearLayout
 
     internal var evOpen = false
+    internal lateinit var evCaption: TextView
+    /** Portrait: the album, the shutter and the tools; larger and higher while the exposure bar is folded away. */
+    internal var keysRow: LinearLayout? = null
+    internal var cardZoom: Zoomed? = null // the film card and 曝光
+    internal var dialShelf: android.widget.FrameLayout? = null // the exposure bar's own room
+    internal var keysAt = 0f // 0 the bar folded away, all else large; 1 the bar out
+    internal var keysMove: android.animation.ValueAnimator? = null
+    internal var keysMoveTo = 0f
 
     // Manual exposure in the band: ISO / shutter chips and one ruler for the chosen one.
     internal lateinit var manualRow: LinearLayout
@@ -418,9 +426,6 @@ class CameraActivity : ComponentActivity() {
     internal lateinit var shutterChip: TextView
 
     internal var manualKey = Settings.SHUTTER
-
-    /** Portrait with height to spare under the controls: the EV ruler stays out, no empty band. */
-    internal var dialPinned = false
 
     internal lateinit var quickButton: ImageView
 
@@ -1009,26 +1014,18 @@ class CameraActivity : ComponentActivity() {
             background = panel()
             contentDescription = "曝光补偿"
             addView(evLabel, LinearLayout.LayoutParams(-2, -2))
-            addView(label(11f).apply { text = "曝光"; setTextColor(Style.TEXT_2) }, LinearLayout.LayoutParams(-2, -2))
+            evCaption = label(11f).apply { text = "曝光 ▾"; setTextColor(Style.TEXT_2) }
+            addView(evCaption, LinearLayout.LayoutParams(-2, -2))
             setOnLongClickListener {
                 // hold to switch between automatic and manual exposure
                 val manual = !store.flag(Settings.MANUAL)
+                if (manual) evOpen = true // its two values are on the bar
                 store[Settings.MANUAL] = if (manual) 1f else 0f
                 status.text = if (manual) "手动曝光：左右拖动刻度调 ISO 和快门（长按此键回到自动）" else "已回到自动曝光"
                 haptics.play(Haptics.Event.LOCKED)
                 true
             }
             setOnClickListener {
-                if (store.flag(Settings.MANUAL)) {
-                    if (dialPinned) status.text = "长按“曝光”回到自动曝光"
-                    else { evOpen = !evOpen; haptics.play(Haptics.Event.SEGMENT); updateLabels() }
-                    return@setOnClickListener
-                }
-                if (dialPinned) {
-                    // the ruler is always out: the button returns the bias to zero
-                    if (evStops != 0.0) changeEv(-(evStops * 3).roundToInt())
-                    return@setOnClickListener
-                }
                 evOpen = !evOpen
                 haptics.play(Haptics.Event.SEGMENT)
                 updateLabels()
@@ -1078,7 +1075,6 @@ class CameraActivity : ComponentActivity() {
             setPadding(dp(Space.M), dp(Space.S), dp(Space.M), dp(Space.XS))
             // the EV ruler and manual focus rows open and close smoothly
             layoutTransition = android.animation.LayoutTransition().apply {
-                enableTransitionType(android.animation.LayoutTransition.CHANGING)
                 setDuration(220)
             }
         }
@@ -1204,6 +1200,7 @@ class CameraActivity : ComponentActivity() {
         overlay.readoutAlpha = 1f
         overlay.histogramAlpha = 1f
         val landscape = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        keysMove?.cancel(); keysMove = null; keysRow = null
         fillTopBar(landscape)
         fillControls(landscape)
         if (provider != null) buildZoomButtons() // lens button widths follow the orientation
@@ -1234,6 +1231,7 @@ class CameraActivity : ComponentActivity() {
         val skinned = org.photoall.film.ui.Skin.active
         overlay.frameAround = if (landscape) org.photoall.film.ui.Toy.SOCKET else Style.BG
         if (skinned) frameCount.typeface = org.photoall.film.ui.Skin.figures()
+        var lifted: View? = null
         stage.show(slot, LinearLayout(this).apply {
             orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             setBackgroundColor(Style.BG)
@@ -1267,7 +1265,7 @@ class CameraActivity : ComponentActivity() {
                     cell(thumbnail, 1f, dp(52)),
                     cell(shutter, 1f, dp(80)),
                     cell(quickButton, 1f, dp(52)),
-                    height = dp(96),
+                    height = dp(88),
                 ).apply { setPadding(dp(Space.XL), 0, dp(Space.XL), dp(Space.XS)) }
                 // the shutter's ring is never cut by a narrow cell (a large display size leaves a
                 // third of the width under its 80 dp)
@@ -1289,7 +1287,7 @@ class CameraActivity : ComponentActivity() {
                     controls.layoutTransition = transition
                 }
                 addView(FinderColumn(this@CameraActivity, slot, controls).apply {
-                    onSpare = { spare, finder -> pinDial(spare, finder) }
+                    room = { dialRoom(it) }
                 }, LinearLayout.LayoutParams(-1, 0, 1f))
                 if (high) addView(LinearLayout(this@CameraActivity).apply {
                     orientation = LinearLayout.VERTICAL
@@ -1297,7 +1295,18 @@ class CameraActivity : ComponentActivity() {
                     addView(dialRow, LinearLayout.LayoutParams(-1, -2))
                     addView(manualRow, LinearLayout.LayoutParams(-1, -2))
                 })
-                else addView(shutterRow)
+                else {
+                    clipChildren = false // the keys grow past their row
+                    addView(shutterRow)
+                    if (!shortScreen()) shutterRow.apply {
+                        clipToPadding = false
+                        setPadding(paddingLeft, dp(KEYS_REACH), paddingRight, paddingBottom)
+                        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = -dp(KEYS_REACH) }
+                    }
+                    lifted = shutterRow
+                }
+                keysRow = shutterRow.takeIf { !high && !shortScreen() }
+                placeKeys(animate = false)
             }
             setOnApplyWindowInsetsListener { view, insets ->
                 // Keep clear of the navigation bar and the camera cutout; the status bar is hidden.
@@ -1308,6 +1317,12 @@ class CameraActivity : ComponentActivity() {
                     // sitting under it; only a wide notch in the middle pushes it down.
                     val top = topBarClearance(insets)
                     view.setPadding(bars.left, top, bars.right, bars.bottom)
+                    // the shutter up from the foot of the screen, into the thumb's reach: more where
+                    // only a gesture bar lies under it; a short screen keeps the room for the picture
+                    lifted?.let { row ->
+                        val lift = if (shortScreen()) dp(Space.S) else (dp(68) - bars.bottom).coerceIn(dp(28), dp(44))
+                        if (row.paddingBottom != lift) row.setPadding(row.paddingLeft, row.paddingTop, row.paddingRight, lift)
+                    }
                 }
                 insets
             }
@@ -1534,10 +1549,13 @@ class CameraActivity : ComponentActivity() {
 
     /** The look roller: one step through films, papers or LUTs (the card's category). */
     internal fun stepLook(step: Int) {
-        val count = when (lookPage) { 0 -> FilmEngine.filmStocks.size + 1 + legendaryFilms().size; 1 -> FilmEngine.papers.size + 1; else -> LutLibrary.count }
         val now = lookIndex(lookPage)
-        val next = now + step
-        if (next < 0 || next >= count) { haptics.play(Haptics.Event.LIMIT); return }
+        val looks = when (lookPage) {
+            0 -> (0..FilmEngine.filmStocks.size + legendaryFilms().size).toList()
+            1 -> (0..FilmEngine.papers.size).toList()
+            else -> listOf(0) + LutLibrary.listed(this, now)
+        }
+        val next = looks.getOrNull(looks.indexOf(now) + step) ?: run { haptics.play(Haptics.Event.LIMIT); return }
         haptics.play(Haptics.Event.TICK)
         applyPick(lookPage, next)
         // the open picker turns with the wheel, as the wheel turns with the picker
@@ -3279,7 +3297,7 @@ class CameraActivity : ComponentActivity() {
         layoutPrefs.edit().putBoolean("shutter_high", now).apply()
         haptics.play(Haptics.Event.LOCKED)
         android.widget.Toast.makeText(this,
-            if (now) "快门已上移，曝光条在最下面；再长按曝光条 3 秒换回" else "快门已回到最下面",
+            if (now) "快门已上移，曝光条在最下面（点「曝光」收放）；再长按曝光条 3 秒换回" else "快门已回到最下面",
             android.widget.Toast.LENGTH_SHORT).show()
         attachLayout()
         updateLabels()

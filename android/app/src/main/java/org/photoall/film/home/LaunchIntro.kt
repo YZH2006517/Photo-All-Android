@@ -55,7 +55,7 @@ import org.photoall.film.ui.hapticFeedback
  *
  * One unbroken movement from the icon screen on: the icon screen's icon is handed to a copy
  * beneath it while its ground thins out over the home screen, which frosts; the copy draws out
- * into a small plain card, 「Photo All · V 0.5.0」; the card gathers itself (squeezes, trembles,
+ * into a small plain card, 「Photo All · V 0.5.1」; the card gathers itself (squeezes, trembles,
  * a warm glow builds, the ticks come faster); then 啵 — a sound, a knock, a ring and a spray of
  * droplets — and it is liquid glass (OneMoreGlass `GlassCard`), which opens out into this
  * version's changes, card after card, with the `GlassActionButton` last. 「开始使用」 or back

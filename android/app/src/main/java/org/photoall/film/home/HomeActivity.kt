@@ -1404,13 +1404,13 @@ class HomeActivity : ComponentActivity() {
         thread(name = "home-recent") {
             val all = runCatching { Photos.list(this) }.getOrDefault(emptyList())
             latestPhotoUri = all.firstOrNull()?.uri
-            val key = "${all.size}:${all.firstOrNull()?.uri}:${all.firstOrNull()?.taken}:${all.firstOrNull()?.bytes}:${all.lastOrNull()?.uri}"
+            val key = "${all.size}:${all.firstOrNull()?.uri}:${all.firstOrNull()?.taken}:${all.joinToString("") { Photos.key(it) }.hashCode()}:${all.lastOrNull()?.uri}"
             val unchanged = key == lastRecentKey && (all.isEmpty() || recentGallery != null)
             val items: List<AccordionGalleryView.Item> = if (unchanged) emptyList() else {
                 all.mapIndexed { idx, p ->
                     val initAspect = if (p.width > 0 && p.height > 0) p.width.toFloat() / p.height.toFloat() else 0.75f
                     AccordionGalleryView.Item(
-                        id = "${p.uri}:${p.taken}:${p.bytes}",
+                        id = "${Photos.key(p)}:${p.taken}",
                         uri = p.uri,
                         filmName = prettyFilmName(Photos.filmOf(p)),
                         initialAspect = initAspect,

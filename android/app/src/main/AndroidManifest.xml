@@ -65,10 +65,10 @@
         </activity-alias>
         <service android:name=".ui.LauncherIcon$Over" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
         <!-- 拼贴: photos laid on a board (from the home screen or the album's selection) -->
-        <activity android:name=".collage.CollageActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="behind" />
-        <activity android:name=".collage.PhotoPickerActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="behind" />
+        <activity android:name=".collage.CollageActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="portrait" />
+        <activity android:name=".collage.PhotoPickerActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="portrait" />
         <!-- 照片书: books of photos laid out by templates, read on a desk, exported as PDF / JPG / video -->
-        <activity android:name=".zine.ZineActivity" android:exported="false" android:theme="@style/FilmTheme.LightSurface" android:screenOrientation="behind"
+        <activity android:name=".zine.ZineActivity" android:exported="false" android:theme="@style/FilmTheme.LightSurface" android:screenOrientation="portrait"
             android:windowSoftInputMode="adjustResize" android:launchMode="singleTop" />
         <!-- a .photobook someone sent (from a chat, files, a share): handed to the shelf, nothing else taken in -->
         <activity android:name=".zine.ZineOpenActivity" android:exported="true" android:theme="@android:style/Theme.Translucent.NoTitleBar"
@@ -102,31 +102,31 @@
         <provider android:name="studio.photoall.folio.FolioFiles"
             android:authorities="${applicationId}.folioShare" android:exported="false" android:grantUriPermissions="true" />
         <!-- 暗房志: 胶片百科、12 卷官方校准传奇配方与互动光学实验室 -->
-        <activity android:name=".archive.ArchiveActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="behind" />
-        <activity android:name=".archive.FilmDossierActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="behind" />
-        <activity android:name=".settings.SettingsActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="behind" />
-        <activity android:name=".settings.LogActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="behind" />
-        <activity android:name=".export.ExportQueueActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="behind" />
+        <activity android:name=".archive.ArchiveActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="portrait" />
+        <activity android:name=".archive.FilmDossierActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="portrait" />
+        <activity android:name=".settings.SettingsActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="portrait" />
+        <activity android:name=".settings.LogActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="portrait" />
+        <activity android:name=".export.ExportQueueActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="portrait" />
         <activity android:name=".settings.WhatsNewActivity" android:exported="false" android:screenOrientation="portrait"
             android:theme="@style/FilmSeeThrough" />
-        <activity android:name=".gallery.TuneActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="behind" />
-        <activity android:name=".gallery.GalleryActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="behind" />
-        <activity android:name=".gallery.ViewerActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="behind" />
-        <activity android:name=".gallery.LightboxActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="behind"
+        <activity android:name=".gallery.TuneActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="portrait" />
+        <activity android:name=".gallery.GalleryActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="portrait" />
+        <activity android:name=".gallery.ViewerActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="portrait" />
+        <activity android:name=".gallery.LightboxActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize" />
-        <activity android:name=".gallery.FrameActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="behind" />
+        <activity android:name=".gallery.FrameActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="portrait" />
         <activity android:name="studio.photoall.platform.Studio" android:exported="false"
             android:theme="@style/FilmTheme.LightSurface"
-            android:screenOrientation="behind" android:windowSoftInputMode="adjustResize"
+            android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize"
             android:hardwareAccelerated="true" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|uiMode|fontScale" />
         <provider android:name="studio.photoall.platform.PhotoOutbox"
             android:authorities="${applicationId}.outbox" android:exported="false" android:grantUriPermissions="true" />
         <activity android:name=".ui.CameraBackActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:hardwareAccelerated="true"
             android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize" />
         <activity android:name=".ui.ShelfActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:hardwareAccelerated="true"
-            android:screenOrientation="fullUser" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize" />
+            android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize" />
         <activity android:name=".ui.Cartridge3DActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:hardwareAccelerated="true"
-            android:screenOrientation="behind" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize" />
+            android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize" />
         <activity android:name=".gallery.ImportActivity" android:exported="false" android:theme="@style/FilmTheme.DarkSurface" android:screenOrientation="portrait" />
         <!-- a preset shared as a QR code: the phone's camera scans it and opens its link here -->
         <activity android:name=".settings.PresetLinkActivity" android:exported="true"

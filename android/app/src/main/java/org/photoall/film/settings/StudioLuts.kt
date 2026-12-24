@@ -2,6 +2,8 @@ package org.photoall.film.settings
 
 import android.content.Context
 import android.net.Uri
+import org.json.JSONArray
+import org.json.JSONObject
 
 /** Bridges LUTs authored in LUT Atelier directly into the camera shooting screen's 「我的」 LUT category. */
 object StudioLuts {
@@ -40,6 +42,22 @@ object StudioLuts {
         require(index > 0)
         activate(context, index)
         LutLibrary.name(index)
+    }.getOrNull()
+
+    /** The LUTs the camera offers, in its order, for the photo editor: [{id, label, group, fav}]; null when unreadable. */
+    @JvmStatic fun listJson(context: Context): ByteArray? = runCatching {
+        LutLibrary.load(context)
+        val out = JSONArray()
+        for (i in LutLibrary.listed(context)) out.put(JSONObject()
+            .put("id", LutLibrary.id(i)).put("label", LutLibrary.name(i)).put("group", LutLibrary.group(i))
+            .put("fav", LutLibrary.isFavourite(context, i)))
+        out.toString().toByteArray()
+    }.getOrNull()
+
+    /** The 33^3 RGB8 table of the LUT with this id, or null when there is none (any more). */
+    @JvmStatic fun table(context: Context, id: String?): ByteArray? = runCatching {
+        LutLibrary.load(context)
+        LutLibrary.table(context, LutLibrary.indexOf(id!!))
     }.getOrNull()
 
     private fun activate(context: Context, index: Int) {

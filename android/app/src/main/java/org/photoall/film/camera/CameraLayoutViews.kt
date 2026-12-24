@@ -176,8 +176,8 @@ internal fun CameraActivity.gridRow(vararg cells: Cell, height: Int = dp(42)) = 
  */
 internal class FinderColumn(context: android.content.Context, private val finder: View, private val rows: View) :
     android.view.ViewGroup(context) {
-    /** Told the height left empty under the rows, and the viewfinder's, after each layout. */
-    var onSpare: (Int, Int) -> Unit = { _, _ -> }
+    /** Height to keep free under the rows, at this width. */
+    var room: (Int) -> Int = { 0 }
     init {
         addView(finder)
         addView(rows)
@@ -188,7 +188,7 @@ internal class FinderColumn(context: android.content.Context, private val finder
         val h = View.MeasureSpec.getSize(heightMeasureSpec)
         rows.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
         finder.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.AT_MOST),
-            View.MeasureSpec.makeMeasureSpec(maxOf(0, h - rows.measuredHeight), View.MeasureSpec.AT_MOST))
+            View.MeasureSpec.makeMeasureSpec(maxOf(0, h - rows.measuredHeight - room(w)), View.MeasureSpec.AT_MOST))
         setMeasuredDimension(w, h)
     }
 
@@ -196,7 +196,6 @@ internal class FinderColumn(context: android.content.Context, private val finder
         val left = (width - finder.measuredWidth) / 2
         finder.layout(left, 0, left + finder.measuredWidth, finder.measuredHeight)
         rows.layout(0, finder.measuredHeight, width, finder.measuredHeight + rows.measuredHeight)
-        onSpare(height - finder.measuredHeight - rows.measuredHeight, finder.measuredHeight)
     }
 }
 
