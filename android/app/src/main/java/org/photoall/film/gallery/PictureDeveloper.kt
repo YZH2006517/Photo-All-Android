@@ -39,6 +39,8 @@ data class LookRecipe(
     val lutId: String?, val strength: Float,
     val ev: Float, val temp: Float, val tint: Float, val restore: Float, val edr: Float, val meter: Boolean,
     val chromaDenoise: Float, val rawDenoise: Float,
+    /** The 传奇 film's id (negative; [film] is then its base); 0: the stock as it comes. */
+    val lab: Int = 0,
 ) {
     /** The LUT's place in the list now; 0 without one. Throws when it was deleted meanwhile. */
     val lut: Int get() = lutId?.let { id -> LutLibrary.indexOf(id).also { check(it > 0) { "这款 LUT 已经被删除" } } } ?: 0
@@ -51,7 +53,8 @@ data class LookRecipe(
      */
     val straight: Boolean get() = !filmOn && (lutId == null || strength <= 0f) && ev == 0f && temp == 0f && tint == 0f
 
-    val stock: String get() = FilmEngine.filmStocks[film.coerceIn(0, FilmEngine.filmStocks.lastIndex)]
+    val stock: String get() = org.photoall.film.settings.FilmLab[lab]?.label
+        ?: FilmEngine.filmStocks[film.coerceIn(0, FilmEngine.filmStocks.lastIndex)]
     val paperName: String get() = FilmEngine.papers[paper.coerceIn(0, FilmEngine.papers.lastIndex)]
     val text: String get() = if (straight) "直出" else LookFamilies.recipeText(filmOn, printOn, stock, paperName, runCatching { lut }.getOrDefault(0))
 
@@ -60,7 +63,7 @@ data class LookRecipe(
         put("filmOn", filmOn).put("film", film).put("printOn", printOn).put("paper", paper)
         put("lut", lutId ?: "").put("strength", strength.toDouble()).put("ev", ev.toDouble())
         put("temp", temp.toDouble()).put("tint", tint.toDouble()).put("restore", restore.toDouble()).put("edr", edr.toDouble())
-        put("meter", meter).put("chroma", chromaDenoise.toDouble()).put("rawNr", rawDenoise.toDouble())
+        put("meter", meter).put("chroma", chromaDenoise.toDouble()).put("rawNr", rawDenoise.toDouble()).put("lab", lab)
     }
 
     companion object {
@@ -70,7 +73,7 @@ data class LookRecipe(
             return LookRecipe(p.keys().asSequence().associateWith { p.getDouble(it).toFloat() },
                 o.getBoolean("filmOn"), o.getInt("film"), o.getBoolean("printOn"), o.getInt("paper"),
                 o.getString("lut").ifEmpty { null }, f("strength"), f("ev"), f("temp"), f("tint"), f("restore"), f("edr"),
-                o.getBoolean("meter"), f("chroma"), f("rawNr"))
+                o.getBoolean("meter"), f("chroma"), f("rawNr"), o.optInt("lab", 0))
         }
     }
 }
@@ -258,7 +261,7 @@ class PictureDeveloper(context: Context) : AutoCloseable {
         log.put("拍摄", "来源", "导入的照片")
         val text = r.text + " · 导入"
         val film = if (r.filmOn) r.stock else ""
-        val stem = "FILM_${stamp}_" + if (r.straight) "straight" else (if (r.filmOn) r.stock else "digital").replace(Regex("[^a-z0-9]+"), "-")
+        val stem = "FILM_${stamp}_" + if (r.straight) "straight" else (if (r.filmOn) r.stock.lowercase(Locale.US) else "digital").replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { "film" }
         val name = "$stem.${spec.format.extension}"
         val tiff = spec.format == ExportSpec.Format.TIFF
 

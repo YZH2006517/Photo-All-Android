@@ -477,6 +477,8 @@ class CameraActivity : ComponentActivity() {
     internal val lutDial by lazy { org.photoall.film.ui.StrengthDial(resources.displayMetrics.density) }
 
     internal var lutDialOn = false
+    /** The ring turned with the list closed goes again on its own. */
+    internal val lutDialAway = Runnable { if (!lutDialOn && !lutDialDragging) revealLutDial(false) }
 
     internal var lutDialDragging = false
 

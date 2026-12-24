@@ -196,7 +196,7 @@ class CanisterView(context: Context) : View(context) {
         }
 
         /** "kodak portra 400" -> "Portra 400", "kodak vision3 500t" -> "Vision3 500T". */
-        fun displayName(stock: String): String = org.photoall.film.settings.FilmLab.of(stock)?.let { "${it.name} ${it.iso}" } ?: stock.split(' ')
+        fun displayName(stock: String): String = org.photoall.film.settings.FilmLab.of(stock)?.label ?: stock.split(' ')
             .filter { it.isNotEmpty() && it !in setOf("kodak", "fujifilm", "fuji", "ilford") }
             .joinToString(" ") { w ->
                 when {

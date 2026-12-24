@@ -162,7 +162,7 @@ object Recipe {
     /** The film's name as shown: a made/legendary film's (with its ISO), a stock's, or 直出. */
     fun filmName(values: SettingValues): String {
         if (!values.flag(Settings.FILM_ON)) return "直出"
-        FilmLab.active(values)?.let { return if (it.name.contains(it.iso.toString())) it.name else "${it.name} ${it.iso}" }
+        FilmLab.active(values)?.let { return it.label }
         val stock = org.photoall.film.engine.FilmEngine.filmStocks.getOrNull(values["film"].toInt()) ?: return "胶片"
         return org.photoall.film.ui.CanisterView.displayName(stock)
     }

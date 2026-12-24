@@ -29,6 +29,9 @@ object FilmLab {
         /** The stock name its cartridge is drawn by (CartridgeSprites, FilmLabel). */
         val stock get() = PREFIX + id
 
+        /** Its name with its ISO, said once ("Velvia 50", not "Velvia 50 50"). */
+        val label get() = if (name.contains(iso.toString())) name else "$name $iso"
+
         /** A root's value ([rootKeys]), as it comes when not moved. */
         fun root(key: String): Float = roots[key] ?: rootDefault(key)
     }
