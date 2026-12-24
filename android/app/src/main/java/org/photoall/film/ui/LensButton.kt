@@ -29,11 +29,15 @@ class LensButton(context: Context) : View(context) {
         textAlign = Paint.Align.CENTER
         textSize = 7.5f * density * fontScale
     }
-    private val disc = Paint(Paint.ANTI_ALIAS_FLAG)
+    /** Clear glass on the picture (see [GlassKey]); the lens in use a little darker and lit. */
+    private val glass = GlassKey(density)
+    private val ring = android.graphics.RectF()
     private var mm = ""
     private var active = false
     private var t = 0f // 0 idle .. 1 in use (animated)
     private var animator: ValueAnimator? = null
+    /** The default theme: Apple's pills (dark discs, the one in use in yellow). */
+    private val apple = Style.glass && !Skin.active
 
     init {
         isClickable = true
@@ -60,10 +64,10 @@ class LensButton(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         val cx = width / 2f
         val cy = height / 2f
-        val r = min(width, height) / 2f * (0.86f + 0.14f * t)
-        disc.color = mix(0x80151515.toInt(), 0xf2e6e4dc.toInt(), t)
-        canvas.drawCircle(cx, cy, r, disc)
-        val ink = mix(0xfff2f0ea.toInt(), 0xff1c1c1a.toInt(), t)
+        val r = min(width, height) / 2f * (0.8f + 0.2f * t)
+        ring.set(cx - r, cy - r, cx + r, cy + r)
+        glass.draw(canvas, ring, r, shade = mix(0x1f000000, 0x4d000000, t), lit = t)
+        val ink = mix(0xffffffff.toInt(), Style.ACCENT, t)
         number.color = ink
         unit.color = ink
         val nh = number.descent() - number.ascent()

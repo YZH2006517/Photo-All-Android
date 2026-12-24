@@ -24,10 +24,10 @@ class Segmented(context: Context, private val options: List<String>) : View(cont
     var enabled: (Int) -> Boolean = { true }
     var onPick: (Int) -> Unit = {}
     var onBlocked: (Int) -> Unit = {}
-    var trackColor = Style.BG
-    var indicatorColor = Style.SURFACE_2
+    var trackColor = if (!Style.glass) Style.BG else if (Style.palette.light) 0x14000000 else 0x1affffff
+    var indicatorColor = if (!Style.glass) Style.SURFACE_2 else if (Style.palette.light) 0xffffffff.toInt() else 0x40ffffff
     /** A capsule (round ends) instead of rounded corners; the thumb lifted with a soft shadow. */
-    var pill = false
+    var pill = Style.glass
     /** The words' colours, chosen and not (null: the theme's). */
     var onText: Int? = null
     var offText: Int? = null
@@ -38,10 +38,15 @@ class Segmented(context: Context, private val options: List<String>) : View(cont
         textAlign = Paint.Align.CENTER
     }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val rect = RectF()
     private var position = 0f // the indicator, in cells (animated)
+    private var stretch = 0f  // subtle fluid squash-stretch mid-glide (0..1)
+    private var rimShader: android.graphics.LinearGradient? = null
     private var animator: ValueAnimator? = null
-    private val pad = 3 * density
+    // a pill's thumb sits a little further in: its soft shadow (2.5 dp, 1 dp down) stays inside
+    // the track (a 4 dp shadow 1.5 dp down was cut off at the bottom)
+    private val pad get() = (if (pill) 4 else 3) * density
 
     init {
         isClickable = true
@@ -55,22 +60,56 @@ class Segmented(context: Context, private val options: List<String>) : View(cont
         animator?.cancel()
         if (!animate || !isAttachedToWindow || width == 0) {
             position = selected.toFloat()
+            stretch = 0f
             invalidate()
             return
         }
-        animator = ValueAnimator.ofFloat(position, selected.toFloat()).apply {
-            // a pill's thumb slides over like a drop, a touch past and back
-            duration = if (pill) 380 else 220
-            interpolator = if (pill) android.view.animation.OvershootInterpolator(1.15f) else DecelerateInterpolator(2f)
-            addUpdateListener { position = it.animatedValue as Float; invalidate() }
+        val from = position
+        val to = selected.toFloat()
+        val span = kotlin.math.abs(to - from).coerceIn(0.25f, 1.5f)
+        animator = ValueAnimator.ofFloat(from, to).apply {
+            // fluid spring glide with subtle mid-flight squash-stretch
+            duration = if (pill) 285L else 210L
+            interpolator = if (pill) android.view.animation.OvershootInterpolator(0.88f) else DecelerateInterpolator(2.2f)
+            addUpdateListener { a ->
+                position = a.animatedValue as Float
+                val f = a.animatedFraction
+                stretch = kotlin.math.sin(f * Math.PI).toFloat() * span
+                invalidate()
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    stretch = 0f
+                    invalidate()
+                }
+            })
             start()
         }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        rim.strokeWidth = 1f * density
+        rimShader = if (h > 0) android.graphics.LinearGradient(
+            0f, pad, 0f, h - pad,
+            intArrayOf(0x80ffffff.toInt(), 0x14ffffff, 0x33ffffff),
+            floatArrayOf(0f, 0.6f, 1f),
+            android.graphics.Shader.TileMode.CLAMP,
+        ) else null
+    }
+
+    override fun onDetachedFromWindow() {
+        animator?.cancel()
+        animator = null
+        stretch = 0f
+        super.onDetachedFromWindow()
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val fm = text.fontMetrics
         val h = max(40 * density, (fm.descent - fm.ascent) + 18 * density)
-        setMeasuredDimension(getDefaultSize(suggestedMinimumWidth, widthMeasureSpec), h.roundToInt())
+        // a height given exactly (a 34 dp capsule) is kept: drawn taller, its bottom was cut off
+        setMeasuredDimension(getDefaultSize(suggestedMinimumWidth, widthMeasureSpec), resolveSize(h.roundToInt(), heightMeasureSpec))
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -81,20 +120,22 @@ class Segmented(context: Context, private val options: List<String>) : View(cont
         rect.set(0f, 0f, w, h)
         canvas.drawRoundRect(rect, r, r, fill)
         val cell = (w - 2 * pad) / options.size
-        fill.color = indicatorColor
-        rect.set(pad + position * cell, pad, pad + (position + 1) * cell, h - pad)
-        if (pill) fill.setShadowLayer(4f * density, 0f, 1.5f * density, 0x33000000)
-        canvas.drawRoundRect(rect, r - pad, r - pad, fill)
-        fill.clearShadowLayer()
+        val extraW = cell * 0.045f * stretch
+        val shrinkH = 1.2f * density * stretch
+        val left = (pad + position * cell - extraW).coerceAtLeast(pad)
+        val right = (pad + (position + 1) * cell + extraW).coerceAtMost(w - pad)
         if (pill) {
-            // glass: a bright rim along the thumb's top, fading down
-            fill.style = Paint.Style.STROKE
-            fill.strokeWidth = 1f * density
-            fill.shader = android.graphics.LinearGradient(0f, rect.top, 0f, rect.bottom,
-                intArrayOf(0x80ffffff.toInt(), 0x14ffffff, 0x33ffffff), floatArrayOf(0f, 0.6f, 1f), android.graphics.Shader.TileMode.CLAMP)
+            // Lightweight soft contact shadow without per-frame software blur shader
+            fill.color = 0x18000000
+            rect.set(left, pad + shrinkH + 1.2f * density, right, h - pad - shrinkH + 1.6f * density)
             canvas.drawRoundRect(rect, r - pad, r - pad, fill)
-            fill.shader = null
-            fill.style = Paint.Style.FILL
+        }
+        fill.color = indicatorColor
+        rect.set(left, pad + shrinkH, right, h - pad - shrinkH)
+        canvas.drawRoundRect(rect, r - pad, r - pad, fill)
+        if (pill && rimShader != null) {
+            rim.shader = rimShader
+            canvas.drawRoundRect(rect, r - pad, r - pad, rim)
         }
         val base = 14 * resources.displayMetrics.scaledDensity
         for ((i, label) in options.withIndex()) {

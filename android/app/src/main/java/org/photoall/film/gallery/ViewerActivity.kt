@@ -51,6 +51,10 @@ class ViewerActivity : Activity() {
     private lateinit var exposureLine: TextView
     private var film: String? = null
     private var privateOnly = false
+    private var tetherKind: String? = null
+    private var tetherStartId: Long = 0L
+    private var tetherEntries: List<org.photoall.tether.develop.Library.Entry> = emptyList()
+    private var pendingTetherDelete: org.photoall.tether.develop.Library.Entry? = null
     private lateinit var histogram: HistogramView
     private lateinit var panel: LinearLayout
     private lateinit var photoFrame: FrameLayout
@@ -105,6 +109,9 @@ class ViewerActivity : Activity() {
         favoritesOnly = intent.getBooleanExtra(FAVORITES, false)
         film = intent.getStringExtra(FILM)
         privateOnly = intent.getBooleanExtra(PRIVATE, false)
+        tetherKind = intent.getStringExtra(TETHER_KIND)
+        tetherStartId = intent.getLongExtra(TETHER_ID, 0L)
+        if (tetherKind != null) org.photoall.tether.TetherRuntime.ensureInit(this)
         image = ZoomImageView(this).apply {
             onSwipe = { step -> show(index + step) }
             onSwipeVertical = { step -> setPanel(panelLevel + step) }
@@ -136,8 +143,11 @@ class ViewerActivity : Activity() {
         panel = object : LinearLayout(this) {
             override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
                 super.onLayout(changed, l, t, r, b)
-                frost.clipBounds = android.graphics.Rect(l, t, r, b)
-                frost.invalidate()
+                // where the sheet is now; the blurred picture itself is unchanged, not drawn again
+                val ty = translationY.toInt()
+                val now = frost.clipBounds
+                if (now == null || now.left != l || now.top != t + ty || now.right != r || now.bottom != b + ty)
+                    frost.clipBounds = android.graphics.Rect(l, t + ty, r, b + ty)
             }
         }.apply {
             orientation = LinearLayout.VERTICAL
@@ -182,8 +192,12 @@ class ViewerActivity : Activity() {
                 addView(counter)
                 addView(date)
             }, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(iconButton(Icon.Kind.ROTATE, "旋转照片（顺时针 90°）") { rotate() }, LinearLayout.LayoutParams(dp(48), dp(48)))
-            addView(favoriteButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+            if (tetherKind == null) {
+                addView(iconButton(Icon.Kind.ROTATE, "旋转照片（顺时针 90°）") { rotate() }, LinearLayout.LayoutParams(dp(48), dp(48)))
+                addView(favoriteButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+            } else {
+                addView(View(this@ViewerActivity), LinearLayout.LayoutParams(dp(48), dp(48)))
+            }
         }
         // The film's edge print under the picture: stock on the left, frame on the right.
         edgeFilm = edgeText()
@@ -213,13 +227,31 @@ class ViewerActivity : Activity() {
         }
         val actions = LinearLayout(this).apply {
             setPadding(dp(8), dp(4), dp(8), dp(4))
-            for ((kind, label, action) in listOf<Triple<Icon.Kind, String, () -> Unit>>(
-                Triple(Icon.Kind.SHARE, "分享") { shareMenu() },
-                Triple(Icon.Kind.EDIT, "编辑") { openEditor() },
-                Triple(Icon.Kind.FRAME, "边框") { openFrames() },
-                Triple(Icon.Kind.INFO, "信息") { setPanel(if (panelLevel == 2) 0 else 2) },
-                Triple(Icon.Kind.TRASH, "删除") { trash() },
-            )) addView(action(kind, label, action), LinearLayout.LayoutParams(0, dp(60), 1f))
+            val items = when (tetherKind) {
+                org.photoall.tether.develop.Library.PRINT -> listOf<Triple<Icon.Kind, String, () -> Unit>>(
+                    Triple(Icon.Kind.SHARE, "分享") { shareMenu() },
+                    Triple(Icon.Kind.ROTATE, "重冲") { tetherRedevelop() },
+                    Triple(Icon.Kind.EDIT, "修图") { openEditor() },
+                    Triple(Icon.Kind.FRAME, "装裱") { openFrames() },
+                    Triple(Icon.Kind.INFO, "信息") { setPanel(if (panelLevel == 2) 0 else 2) },
+                    Triple(Icon.Kind.TRASH, "删除") { trash() },
+                )
+                org.photoall.tether.develop.Library.ORIGINAL -> listOf<Triple<Icon.Kind, String, () -> Unit>>(
+                    Triple(Icon.Kind.ROTATE, "冲洗") { tetherRedevelop() },
+                    Triple(Icon.Kind.LIGHTBOX, "设为预览") { tetherUsePreview() },
+                    Triple(Icon.Kind.SHARE, "分享") { shareMenu() },
+                    Triple(Icon.Kind.INFO, "信息") { setPanel(if (panelLevel == 2) 0 else 2) },
+                    Triple(Icon.Kind.TRASH, "删除") { trash() },
+                )
+                else -> listOf<Triple<Icon.Kind, String, () -> Unit>>(
+                    Triple(Icon.Kind.SHARE, "分享") { shareMenu() },
+                    Triple(Icon.Kind.EDIT, "编辑") { openEditor() },
+                    Triple(Icon.Kind.FRAME, "边框") { openFrames() },
+                    Triple(Icon.Kind.INFO, "信息") { setPanel(if (panelLevel == 2) 0 else 2) },
+                    Triple(Icon.Kind.TRASH, "删除") { trash() },
+                )
+            }
+            for ((kind, label, action) in items) addView(action(kind, label, action), LinearLayout.LayoutParams(0, dp(60), 1f))
         }
         val hairline = Style.hairline(this)
         chrome = listOf(topBar, edge, meta, hairline, actions)
@@ -328,6 +360,32 @@ class ViewerActivity : Activity() {
     @Deprecated("System confirmation for favourites / recycle bin / rotation")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION") super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 2) {
+            val del = pendingTetherDelete
+            pendingTetherDelete = null
+            if (resultCode == RESULT_OK && del != null) {
+                org.photoall.tether.develop.Library.forget(this, listOf(del))
+                android.widget.Toast.makeText(this, "已删除", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            reload()
+            return
+        }
+        if (requestCode == 3 || requestCode == 4) {
+            val savedUri = data?.data
+            if (resultCode == RESULT_OK && savedUri != null) {
+                val src = currentTetherEntry()
+                val framed = requestCode == 4
+                val baseName = (src?.name ?: "Tether").substringBeforeLast('.')
+                val suffix = if (framed) "_frame.jpg" else "_edit.jpg"
+                org.photoall.tether.develop.Library.registerExternalPrint(
+                    this, savedUri, baseName + suffix, src, isFramed = framed,
+                    noteSuffix = if (framed) "\n边框\t装裱\t已存回联机相册" else "\n修图\t微调\t已存回联机相册",
+                )
+                android.widget.Toast.makeText(this, "已存回联机相册", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            reload()
+            return
+        }
         val turning = pendingTurn
         pendingTurn = null
         if (turning != null && resultCode == RESULT_OK) { rotate(turning); return }
@@ -358,6 +416,42 @@ class ViewerActivity : Activity() {
 
     private fun reload() {
         loader.later {
+            val tk = tetherKind
+            if (tk != null) {
+                val entries = if (tk == org.photoall.tether.develop.Library.PRINT)
+                    org.photoall.tether.develop.Library.prints()
+                else org.photoall.tether.develop.Library.originals()
+                val mapped = entries.map { e ->
+                    val desc = e.recipe?.let { rj ->
+                        runCatching { org.photoall.tether.engine.Recipe.fromJson(rj).summary() }.getOrNull()
+                    } ?: if (e.kind == org.photoall.tether.develop.Library.ORIGINAL) "联机原片" else ""
+                    val bytes = runCatching {
+                        contentResolver.openAssetFileDescriptor(Uri.parse(e.uri), "r")?.use { it.length.coerceAtLeast(0L) } ?: 0L
+                    }.getOrDefault(0L)
+                    Photos.Photo(
+                        uri = Uri.parse(e.uri),
+                        name = e.name,
+                        width = e.width,
+                        height = e.height,
+                        taken = (e.shotTime.takeIf { it > 0 } ?: e.time) / 1000L,
+                        bytes = bytes,
+                        favorite = false,
+                        description = desc,
+                        file = null,
+                    )
+                }
+                val startIdx = if (tetherStartId != 0L) {
+                    val found = entries.indexOfFirst { it.id == tetherStartId }
+                    tetherStartId = 0L
+                    if (found >= 0) found else index
+                } else index
+                runOnUiThread {
+                    tetherEntries = entries
+                    photos = mapped
+                    show(startIdx, keepImage = false)
+                }
+                return@later
+            }
             val list = Photos.filter(Photos.list(this, favoritesOnly), film, privateOnly)
             runOnUiThread {
                 photos = list
@@ -367,6 +461,7 @@ class ViewerActivity : Activity() {
     }
 
     private fun current() = photos.getOrNull(index)
+    private fun currentTetherEntry() = if (tetherKind != null) tetherEntries.getOrNull(index) else null
 
     private fun show(target: Int, keepImage: Boolean = true) {
         if (photos.isEmpty()) {
@@ -410,7 +505,7 @@ class ViewerActivity : Activity() {
                     val s = minOf(1f, 4096f / maxOf(inf.size.width, inf.size.height))
                     decoder.setTargetSize((inf.size.width * s).toInt(), (inf.size.height * s).toInt())
                 }
-            }.getOrNull()
+            }.getOrNull() ?: if (tetherKind != null) decodeTetherRawPreview(photo.uri, photo.name) else null
             // the histogram reads pixels: from a small software copy of its own
             val counts = runCatching {
                 ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, photo.uri)) { decoder, inf, _ ->
@@ -418,7 +513,12 @@ class ViewerActivity : Activity() {
                     decoder.setTargetSize(maxOf(1, (inf.size.width * s).toInt()), maxOf(1, (inf.size.height * s).toInt()))
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 }.let { small -> HistogramPainter.of(small, bins = 256, grid = 768).also { small.recycle() } }
-            }.getOrNull()
+            }.getOrNull() ?: bitmap?.let { b ->
+                runCatching {
+                    val sw = if (b.config == Bitmap.Config.HARDWARE) b.copy(Bitmap.Config.ARGB_8888, false) else b
+                    HistogramPainter.of(sw, bins = 256, grid = 768).also { if (sw !== b) sw.recycle() }
+                }.getOrNull()
+            }
             val info = ShotInfo.read(this, photo.uri)
             val log = ShotLog.load(this, photo.name)
             runOnUiThread {
@@ -593,37 +693,47 @@ class ViewerActivity : Activity() {
             return
         }
         if (from == panelLevel) return
-        // between the histogram alone and the whole record: the height glides
-        val startH = panel.height
-        if (panelLevel == 2) { placeHistogram(2); detailScroll.visibility = View.VISIBLE }
-        else detailScroll.smoothScrollTo(0, 0)
-        val endH = if (panelLevel == 2) sheetHeight(2) else {
-            // the closed height as it will be laid out: histogram back under the handle
+        // between the histogram alone and the whole record: the sheet is laid out once at the
+        // full height and slides (a new layout every frame measured the whole record: hundreds
+        // of rows once a shot log section is open)
+        val full = sheetHeight(2)
+        var downTo = 0f
+        if (panelLevel == 2) {
+            // already at the full height (a slide down caught half way): on from where it is
+            if (lp.height != full) {
+                val small = panel.height
+                placeHistogram(2); detailScroll.visibility = View.VISIBLE
+                lp.height = full; panel.layoutParams = lp
+                panel.translationY = (full - small).toFloat()
+            }
+        } else {
             detailScroll.visibility = View.GONE
             placeHistogram(1)
             lp.height = -2
-            sheetHeight(1).also {
-                placeHistogram(2)
-                detailScroll.visibility = View.VISIBLE
-            }
+            val small = sheetHeight(1)
+            placeHistogram(2); detailScroll.visibility = View.VISIBLE
+            lp.height = full; panel.layoutParams = lp
+            detailScroll.smoothScrollTo(0, 0)
+            downTo = (full - small).toFloat()
         }
-        lp.height = startH
-        panel.layoutParams = lp
-        sheetAnim = android.animation.ValueAnimator.ofInt(startH, endH).apply {
+        syncFrost()
+        val to = if (panelLevel == 2) 0f else downTo
+
+        sheetAnim = android.animation.ObjectAnimator.ofFloat(panel, View.TRANSLATION_Y, panel.translationY, to).apply {
             duration = 320
             interpolator = ease
-            addUpdateListener {
-                lp.height = it.animatedValue as Int
-                panel.layoutParams = lp
-            }
+            addUpdateListener { syncFrost() }
             addListener(object : android.animation.AnimatorListenerAdapter() {
+                private var cancelled = false
+                override fun onAnimationCancel(animation: android.animation.Animator) { cancelled = true }
                 override fun onAnimationEnd(animation: android.animation.Animator) {
-                    if (panelLevel == 1) {
-                        placeHistogram(1)
-                        detailScroll.visibility = View.GONE
-                        lp.height = -2
-                        panel.layoutParams = lp
-                    }
+                    if (cancelled || panelLevel != 1) return
+                    placeHistogram(1)
+                    detailScroll.visibility = View.GONE
+                    lp.height = -2
+                    panel.layoutParams = lp
+                    panel.translationY = 0f
+                    syncFrost()
                 }
             })
             start()
@@ -649,7 +759,7 @@ class ViewerActivity : Activity() {
         val sections = LinkedHashMap<String, List<Pair<String, String>>>()
         // The recipe was written at save time; older photos only have it in the file name.
         val recipe = p.description.ifEmpty {
-            Regex("""^FILM_\d{8}_\d{6}(?:_\d{3})?_(.+)\.jpg$""").find(p.name)?.groupValues?.get(1)?.replace('-', ' ') ?: "—"
+            Regex("""^FILM_\d{8}_\d{6}(?:_\d{3})?_(.+)\.(?:jpg|png)$""").find(p.name)?.groupValues?.get(1)?.replace('-', ' ') ?: "—"
         }
         sections["照片"] = listOf(
             "配方" to recipe,
@@ -669,8 +779,21 @@ class ViewerActivity : Activity() {
         if (detailsFor == p.uri) return
         detailsFor = p.uri
         val log = shotLog
-        if (log != null) for ((name, rows) in log.sections) sections[name] = rows.toList()
-        else sections["拍摄档案"] = listOf("说明" to "这张照片没有拍摄档案（档案功能加入之前拍的）")
+        val te = currentTetherEntry()
+        if (log != null) {
+            for ((name, rows) in log.sections) sections[name] = rows.toList()
+        } else if (te != null) {
+            if (te.meta.isNotEmpty()) sections["联机相机参数"] = te.meta.entries.map { it.key to it.value }
+            if (te.note.isNotBlank()) {
+                val noteRows = te.note.lines().mapNotNull { line ->
+                    val parts = line.split('\t')
+                    if (parts.size >= 2) parts[0] to parts[1] else line.trim().takeIf { it.isNotEmpty() }?.let { "记录" to it }
+                }
+                if (noteRows.isNotEmpty()) sections["冲印记录"] = noteRows
+            }
+        } else {
+            sections["拍摄档案"] = listOf("说明" to "这张照片没有拍摄档案（档案功能加入之前拍的）")
+        }
 
         detailText = buildString {
             for ((name, rows) in sections) {
@@ -717,18 +840,26 @@ class ViewerActivity : Activity() {
             val body = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(14), 0, dp(14), dp(8))
+                dividerDrawable = android.graphics.drawable.GradientDrawable().apply { setColor(Style.HAIRLINE); setSize(1, 1) }
+                showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
                 visibility = if (name in expanded) View.VISIBLE else View.GONE
             }
             // a section's rows are made when it is first opened (a shot log has hundreds)
             fun fill() {
                 if (body.childCount > 0) return
-                rows.forEachIndexed { i, (label, value) ->
-                    if (i > 0) body.addView(Style.hairline(this@ViewerActivity), LinearLayout.LayoutParams(-1, 1))
+                for ((label, value) in rows) {
                     body.addView(LinearLayout(this@ViewerActivity).apply {
                         setPadding(0, dp(7), 0, dp(7))
+                        // long-press: this row copied (a selectable text per row made scrolling heavy)
+                        setOnLongClickListener {
+                            getSystemService(android.content.ClipboardManager::class.java)
+                                ?.setPrimaryClip(android.content.ClipData.newPlainText(label, value))
+                            android.widget.Toast.makeText(this@ViewerActivity, "已复制「$label」", android.widget.Toast.LENGTH_SHORT).show()
+                            true
+                        }
                         addView(text(label, Style.TEXT_2).apply { textSize = 12.5f }, LinearLayout.LayoutParams(0, -2, 1f))
                         addView(text(value, Style.TEXT).apply {
-                            gravity = Gravity.END; setTextIsSelectable(true); Style.numeric(this)
+                            gravity = Gravity.END; Style.numeric(this)
                         }, LinearLayout.LayoutParams(0, -2, 1.5f).apply { marginStart = dp(10) })
                     })
                 }
@@ -784,7 +915,7 @@ class ViewerActivity : Activity() {
     private fun share() {
         val photo = current() ?: return
         startActivity(Intent.createChooser(
-            Intent(Intent.ACTION_SEND).setType("image/jpeg").putExtra(Intent.EXTRA_STREAM, photo.uri)
+            Intent(Intent.ACTION_SEND).setType(if (photo.name.endsWith(".png")) "image/png" else "image/jpeg").putExtra(Intent.EXTRA_STREAM, photo.uri)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "分享照片"))
     }
 
@@ -823,38 +954,93 @@ class ViewerActivity : Activity() {
         sheet.show()
     }
 
-    /** The editor: tone, colour, crop; the result is kept as a new photo. */
+    /** The editor: tone, colour, crop; the result is kept as a new photo (saved back to tether album when in tether mode). */
     private fun openEditor() {
         val photo = current() ?: return
-        startActivity(Intent(this, EditActivity::class.java)
-            .putExtra(EditActivity.URI, photo.uri)
-            .putExtra(EditActivity.NAME, photo.name)
-            .putExtra(EditActivity.PRIVATE, photo.file != null)
-            .putExtra(EditActivity.DESCRIPTION, photo.description))
+        val i = studio.photoall.platform.Workspace.intent(this, "grain", photo.uri, photo.name, photo.file != null)
+        if (tetherKind != null) {
+            i.putExtra(studio.photoall.platform.Workspace.FOLDER, org.photoall.tether.develop.Library.FOLDER)
+            @Suppress("DEPRECATION") startActivityForResult(i, 3)
+        } else {
+            org.photoall.film.ui.PageMotion.start(this, i)
+        }
     }
 
-    /** The border editor for this photo, numbered as in the contact sheet. */
+    /** The border editor for this photo, numbered as in the contact sheet (saved back to tether album when in tether mode). */
     private fun openFrames() {
         val photo = current() ?: return
-        startActivity(Intent(this, FrameActivity::class.java)
-            .putExtra(FrameActivity.URI, photo.uri)
-            .putExtra(FrameActivity.NAME, photo.name)
-            .putExtra(FrameActivity.FRAME, photos.size - index)
-            .putExtra(FrameActivity.FILM, Photos.filmOf(photo))
-            .putExtra(FrameActivity.TAKEN, shot?.takenMs ?: (photo.taken * 1000))
-            .putExtra(FrameActivity.PRIVATE, photo.file != null)
-            .putExtra(FrameActivity.DESCRIPTION, photo.description))
+        val i = studio.photoall.platform.Workspace.intent(this, "frame", photo.uri, photo.name, photo.file != null)
+        if (tetherKind != null) {
+            i.putExtra(studio.photoall.platform.Workspace.FOLDER, org.photoall.tether.develop.Library.FOLDER)
+            @Suppress("DEPRECATION") startActivityForResult(i, 4)
+        } else {
+            org.photoall.film.ui.PageMotion.start(this, i)
+        }
     }
 
     private fun openWith() {
         val photo = current() ?: return
         startActivity(Intent.createChooser(
-            Intent(Intent.ACTION_VIEW).setDataAndType(photo.uri, "image/jpeg")
+            Intent(Intent.ACTION_VIEW).setDataAndType(photo.uri, if (photo.name.endsWith(".png")) "image/png" else "image/jpeg")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "用其他应用打开"))
+    }
+
+    private fun decodeTetherRawPreview(uri: Uri, name: String): Bitmap? = runCatching {
+        val ext = name.substringAfterLast('.', "raw").lowercase()
+        val tmp = java.io.File(cacheDir, "viewer_tether_raw.$ext")
+        contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { input.copyTo(it) } } ?: return null
+        try {
+            org.photoall.tether.engine.RawFile.embeddedJpeg(tmp.path)?.let { bytes ->
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }
+        } finally { tmp.delete() }
+    }.getOrNull()
+
+    private fun tetherRedevelop() {
+        val entry = currentTetherEntry() ?: return
+        val orig = if (entry.kind == org.photoall.tether.develop.Library.ORIGINAL) entry
+        else entry.original?.let { org.photoall.tether.develop.Library.byUri(it) }
+            ?: entry.cameraKey?.let { org.photoall.tether.develop.Library.originalOf(it) }
+        if (orig == null) {
+            android.widget.Toast.makeText(this, "这张成片没有保留原片，无法重冲", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        org.photoall.tether.develop.DevelopQueue.redevelop(this, orig)
+        val stock = org.photoall.tether.engine.Films.short(org.photoall.tether.engine.Recipe.load(this).film)
+        android.widget.Toast.makeText(this, "已加入重冲队列 · $stock", android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    private fun tetherUsePreview() {
+        val entry = currentTetherEntry() ?: return
+        org.photoall.tether.develop.Preview.useOriginal(this, entry)
+        android.widget.Toast.makeText(this, "已设为配方预览图", android.widget.Toast.LENGTH_SHORT).show()
     }
 
     private fun trash() {
         val photo = current() ?: return
+        val te = currentTetherEntry()
+        if (te != null) {
+            org.photoall.film.ui.OneMoreGlass.showAlertDialog(
+                this,
+                title = "删除这张照片？",
+                message = "仅从手机删除，相机存储卡上的原片不受影响。",
+                confirmLabel = "删除",
+                destructive = true,
+                cancelLabel = "取消",
+                onConfirm = {
+                    val consent = org.photoall.tether.develop.Library.delete(this, listOf(te))
+                    if (consent != null) {
+                        pendingTetherDelete = te
+                        @Suppress("DEPRECATION")
+                        startIntentSenderForResult(consent, 2, null, 0, 0, 0)
+                    } else {
+                        android.widget.Toast.makeText(this, "已删除", android.widget.Toast.LENGTH_SHORT).show()
+                        reload()
+                    }
+                },
+            )
+            return
+        }
         DeleteConfirm.show(this, listOf(photo)) {
             loader.later {
                 val ask = Photos.trash(this, listOf(photo))
@@ -924,5 +1110,15 @@ class ViewerActivity : Activity() {
         const val FAVORITES = "favorites"
         const val FILM = "film"
         const val PRIVATE = "private"
+        const val TETHER_KIND = "tether_kind"
+        const val TETHER_ID = "tether_id"
+
+        fun openTether(context: android.content.Context, id: Long, kind: String) {
+            context.startActivity(
+                Intent(context, ViewerActivity::class.java)
+                    .putExtra(TETHER_ID, id)
+                    .putExtra(TETHER_KIND, kind)
+            )
+        }
     }
 }

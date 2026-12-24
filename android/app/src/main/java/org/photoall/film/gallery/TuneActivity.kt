@@ -110,9 +110,12 @@ class TuneActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
-        worker.execute { runCatching { engine?.close() }; engine = null }
+        main.removeCallbacksAndMessages(null)
+        val eng = engine
+        engine = null
+        if (eng != null) runCatching { worker.execute { runCatching { eng.close() } } }
         worker.shutdown()
+        super.onDestroy()
     }
 
     // ---- the screen ----------------------------------------------------------------------
@@ -196,10 +199,19 @@ class TuneActivity : ComponentActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16f), dp(8f), dp(16f), dp(10f))
             addView(key("还原", false) { local.clear(); refreshControls(); changed() }, LinearLayout.LayoutParams(0, dp(44f), 1f))
-            addView(key("恢复默认", false) { values.resetAll() }, LinearLayout.LayoutParams(0, dp(44f), 1f).apply { marginStart = dp(8f) })
+            // the 调参台's changes taken away: back to what the film brings (a made film's look, else the defaults)
+            addView(key("恢复胶卷原值", false) {
+                for (k in org.photoall.film.settings.Recipe.tuneKeys()) local[k] = org.photoall.film.settings.Recipe.base(values, k)
+                refreshControls(); changed()
+            }, LinearLayout.LayoutParams(0, dp(44f), 1.2f).apply { marginStart = dp(8f) })
             addView(applyButton, LinearLayout.LayoutParams(0, dp(44f), 1.5f).apply { marginStart = dp(8f) })
         }
 
+        val modeRow = LinearLayout(this@TuneActivity).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(recipeLine, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(modes, LinearLayout.LayoutParams(dp(150f), dp(34f)).apply { marginStart = dp(10f) })
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Style.BG)
@@ -208,11 +220,7 @@ class TuneActivity : ComponentActivity() {
             // below keep the rest
             addView(frame, LinearLayout.LayoutParams(-1, (resources.displayMetrics.heightPixels * 0.33f).roundToInt())
                 .apply { setMargins(dp(14f), dp(2f), dp(14f), 0) })
-            addView(LinearLayout(this@TuneActivity).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                addView(recipeLine, LinearLayout.LayoutParams(0, -2, 1f))
-                addView(modes, LinearLayout.LayoutParams(dp(150f), dp(34f)).apply { marginStart = dp(10f) })
-            }, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(16f), dp(8f), dp(16f), dp(4f)) })
+            addView(modeRow, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(16f), dp(8f), dp(16f), dp(4f)) })
             addView(controls, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(Style.hairline(this@TuneActivity), LinearLayout.LayoutParams(-1, 1))
             addView(bottom, LinearLayout.LayoutParams(-1, -2))
@@ -227,6 +235,25 @@ class TuneActivity : ComponentActivity() {
         showControls()
         syncRecipe()
         syncApply()
+
+        // Precision optical bench entrance choreography (GPU-only, one-shot).
+        if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            val ease = android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f)
+            top.alpha = 0f; top.translationY = -dp(12f).toFloat()
+            top.animate().alpha(1f).translationY(0f).setDuration(230L).setInterpolator(ease).withLayer().start()
+
+            frame.alpha = 0f; frame.scaleX = 0.945f; frame.scaleY = 0.945f
+            frame.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(25L).setDuration(300L).setInterpolator(ease).withLayer().start()
+
+            modeRow.alpha = 0f; modeRow.translationY = dp(14f).toFloat()
+            modeRow.animate().alpha(1f).translationY(0f).setStartDelay(65L).setDuration(250L).setInterpolator(ease).withLayer().start()
+
+            controls.alpha = 0f; controls.translationY = dp(20f).toFloat()
+            controls.animate().alpha(1f).translationY(0f).setStartDelay(105L).setDuration(280L).setInterpolator(ease).withLayer().start()
+
+            bottom.alpha = 0f; bottom.translationY = dp(24f).toFloat()
+            bottom.animate().alpha(1f).translationY(0f).setStartDelay(140L).setDuration(290L).setInterpolator(ease).withLayer().start()
+        }
     }
 
     /** Before a picture: how to get one, in the frame (scrolls when a large display size makes it tall). */
@@ -238,12 +265,8 @@ class TuneActivity : ComponentActivity() {
             gravity = Gravity.CENTER
             setPadding(dp(16f), dp(10f), dp(16f), dp(10f))
             addView(TextView(this@TuneActivity).apply {
-                text = "选一张照片，边调边看"; textSize = 15f; typeface = Style.medium; setTextColor(Style.TEXT); gravity = Gravity.CENTER
-            })
-            addView(TextView(this@TuneActivity).apply {
-                text = "左边原图，右边是冲洗效果，拖动中间的线对比，双指可放大"
-                textSize = 12f; typeface = face; setTextColor(Style.TEXT_2); gravity = Gravity.CENTER
-                setPadding(0, dp(4f), 0, dp(8f))
+                text = "选择参考照片"; textSize = 15.5f; typeface = Style.medium; setTextColor(Style.TEXT); gravity = Gravity.CENTER
+                setPadding(0, 0, 0, dp(8f))
             })
             for ((label, action) in sourceChoices()) addView(TextView(this@TuneActivity).apply {
                 text = label; textSize = 14f; typeface = Style.medium; setTextColor(Style.TEXT); gravity = Gravity.CENTER
@@ -265,9 +288,13 @@ class TuneActivity : ComponentActivity() {
 
     private fun chooseSource() {
         val choices = sourceChoices()
-        AlertDialog.Builder(this).setTitle("换素材")
-            .setItems(choices.map { it.first }.toTypedArray()) { _, i -> choices[i].second() }
-            .show()
+        org.photoall.film.settings.SettingsSheets.showChoiceSheet(
+            context = this,
+            title = "换素材",
+            options = choices.map { it.first },
+            selectedIndex = -1,
+            onSelect = { i -> choices[i].second() },
+        )
     }
 
     // ---- the controls ----------------------------------------------------------------------
@@ -300,6 +327,7 @@ class TuneActivity : ComponentActivity() {
         Knob("g film", "反差", "明暗之间的对比", "柔和", "硬朗", 0.6f, 1.4f),
         Knob("cp amt", "色彩浓度", "胶片各层之间互相抑制，越强颜色越纯、越浓", "淡雅", "浓郁", 0f, 2f),
         Knob("hal amt", "光晕", "亮光边缘泛出的红晕，拍灯光和逆光最明显", "无", "明显", 0f, 4f),
+        Knob("stage clip ev", "过曝光源补偿", "手机 RAW 传感器把强光截在 1.0，补偿回真实光源能量（仅对饱和处生效），让霓虹和灯光长出自然红晕", "关", "+4 档", 0f, 4f, steps = 40, format = "+%.1f 档"),
         Knob("stage scan sharp", "锐度", "扫描底片时的锐化", "柔和", "清晰", 0f, 1.5f),
         Knob(Settings.PUSH, "推拉冲", "推冲：反差更大、颗粒更粗；拉冲：更柔和、颗粒更细", "拉冲", "推冲", -2f, 2f, steps = 4, format = "%+.0f 档"),
         Knob(Settings.CHROMA_NR, "降噪", "只在噪点多的照片上起作用（暗光、高感光度），干净的照片自动少降", "留细节", "更干净", 0f, 1f),
@@ -314,7 +342,10 @@ class TuneActivity : ComponentActivity() {
             background = Style.surface(this@TuneActivity, fill = Style.SURFACE, radiusDp = if (Skin.kind == Skin.ANIME) 16f else 12f, stroke = Style.HAIRLINE)
         }
         for (k in knobs) {
-            if (k.key == "stage scan sharp") list.addView(filterCard(face), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8f) })
+            if (k.key == "stage scan sharp") {
+                list.addView(whiteModeCard(face), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8f) })
+                list.addView(filterCard(face), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8f) })
+            }
             list.addView(card().apply { knob(this, k, face) }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8f) })
         }
         list.addView(card().apply { formatRow(this, face) }, LinearLayout.LayoutParams(-1, -2))
@@ -322,7 +353,11 @@ class TuneActivity : ComponentActivity() {
     }
 
     private fun knob(card: LinearLayout, k: Knob, face: android.graphics.Typeface) {
-        val value = TextView(this).apply { textSize = 13f; setTextColor(Style.TEXT_2); Style.numeric(this) }
+        val value = org.photoall.film.ui.SlidingNumberView(this).apply {
+            textSize = 13f
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setTextColor(Style.TEXT_2)
+        }
         card.addView(LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(TextView(this@TuneActivity).apply {
@@ -330,10 +365,7 @@ class TuneActivity : ComponentActivity() {
             }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(value)
             // hold to put it back to its default
-            setOnLongClickListener { set(k, default(k)); true }
-        })
-        card.addView(TextView(this).apply {
-            text = k.what; textSize = 12f; typeface = face; setTextColor(Style.TEXT_2); setPadding(0, dp(2f), 0, 0)
+            setOnLongClickListener { set(k, org.photoall.film.settings.Recipe.base(values, k.key)); true }
         })
         val bar = SeekBar(this).apply {
             max = k.steps
@@ -348,16 +380,19 @@ class TuneActivity : ComponentActivity() {
             addView(TextView(this@TuneActivity).apply { text = k.high; textSize = 11.5f; typeface = face; setTextColor(Style.TEXT_3); gravity = Gravity.END }, LinearLayout.LayoutParams(0, -2, 1f))
         })
         fun current() = if (k.key == Settings.CHROMA_NR) values[Settings.CHROMA_NR] else values[k.key]
+        var shownOnce = false
         fun show() {
             val v = current()
             bar.progress = (((v - k.min) / (k.max - k.min)) * k.steps).roundToInt().coerceIn(0, k.steps)
-            value.text = if (v == default(k)) "默认" else k.format.format(Locale.US, v)
+            val label = if (v == org.photoall.film.settings.Recipe.base(values, k.key)) "胶卷原值" else k.format.format(Locale.US, v)
+            value.setTextAnimated(label, animate = shownOnce)
+            shownOnce = true
         }
         bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(b: SeekBar, p: Int, fromUser: Boolean) {
                 if (!fromUser) return
                 set(k, k.min + (k.max - k.min) * p / k.steps)
-                value.text = k.format.format(Locale.US, current())
+                value.setTextAnimated(k.format.format(Locale.US, current()), animate = false)
             }
             override fun onStartTrackingTouch(b: SeekBar) {}
             override fun onStopTrackingTouch(b: SeekBar) = show()
@@ -370,28 +405,44 @@ class TuneActivity : ComponentActivity() {
 
     private fun set(k: Knob, v: Float) {
         if (k.key == Settings.CHROMA_NR) {
-            // one 降噪 for both: the colour denoise, and the RAW denoise in the same proportion
-            // (0.3 of it, the default pair at 1)
+            // Simple-mode denoise adjusts chroma NR only (preserves full luminance sharpness);
+            // luminance RAW denoise stays independently controllable in Pro mode's 降噪 tab.
             values[Settings.CHROMA_NR] = v
-            values[Settings.RAW_DENOISE] = 0.3f * v
         } else values[k.key] = v
         if (k.steps <= 8) refreshControls()
+    }
+
+    /** 白位: 原始白位 / 完整扩展（参考白位扩展至输出白点，不随画面内容自动曝光）. */
+    private fun whiteModeCard(face: android.graphics.Typeface) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+        background = Style.surface(this@TuneActivity, fill = Style.SURFACE, radiusDp = if (Skin.kind == Skin.ANIME) 16f else 12f, stroke = Style.HAIRLINE)
+        addView(TextView(this@TuneActivity).apply { text = "白位"; textSize = 15.5f; typeface = Style.medium; setTextColor(Style.TEXT) })
+        val seg = Segmented(this@TuneActivity, listOf("原始白位", "完整扩展"))
+        seg.onPick = { picked ->
+            values[Settings.WHITE_MODE] = picked.toFloat()
+        }
+        addView(seg, LinearLayout.LayoutParams(-1, dp(36f)).apply { topMargin = dp(10f) })
+        val sync = {
+            val idx = values[Settings.WHITE_MODE].toInt().coerceIn(0, 1)
+            seg.select(idx, animate = false)
+        }
+        sync(); standardRefreshers += sync
     }
 
     /** 柔光滤镜: none or one of four, and how strong. */
     private fun filterCard(face: android.graphics.Typeface) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(14f), dp(10f), dp(14f), dp(8f))
+        setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
         background = Style.surface(this@TuneActivity, fill = Style.SURFACE, radiusDp = if (Skin.kind == Skin.ANIME) 16f else 12f, stroke = Style.HAIRLINE)
-        addView(TextView(this@TuneActivity).apply { text = "柔光滤镜"; textSize = 15.5f; typeface = Style.medium; setTextColor(Style.TEXT) })
         addView(TextView(this@TuneActivity).apply {
-            text = "镜头前加一片柔光镜：亮处泛起一层光，人像和逆光更柔"; textSize = 12f; typeface = face; setTextColor(Style.TEXT_2)
-            setPadding(0, dp(2f), 0, dp(6f))
+            text = "柔光滤镜"; textSize = 15.5f; typeface = Style.medium; setTextColor(Style.TEXT)
+            setPadding(0, 0, 0, dp(8f))
         })
         val names = listOf("无", "柔焦", "黑柔", "微光", "泛光")
         addView(chips(names, { values["stage diffusion"].toInt() }) { i -> values["stage diffusion"] = i.toFloat(); refreshControls() })
         val strength = LinearLayout(this@TuneActivity).apply { orientation = LinearLayout.VERTICAL }
-        knob(strength, Knob("stage diff amt", "滤镜强度", "这片柔光镜有多强", "淡", "浓", 0f, 1f), face)
+        knob(strength, Knob("stage diff amt", "滤镜强度", "", "淡", "浓", 0f, 1f), face)
         addView(strength, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6f) })
         val show = { strength.visibility = if (values["stage diffusion"] >= 0.5f) View.VISIBLE else View.GONE }
         show(); standardRefreshers += show
@@ -399,10 +450,9 @@ class TuneActivity : ComponentActivity() {
 
     /** 画幅: the negative's size (grain and halation at their size on it). */
     private fun formatRow(card: LinearLayout, face: android.graphics.Typeface) {
-        card.addView(TextView(this).apply { text = "画幅"; textSize = 15.5f; typeface = Style.medium; setTextColor(Style.TEXT) })
         card.addView(TextView(this).apply {
-            text = "底片越大，颗粒和光晕在照片上越细小"; textSize = 12f; typeface = face; setTextColor(Style.TEXT_2)
-            setPadding(0, dp(2f), 0, dp(6f))
+            text = "画幅"; textSize = 15.5f; typeface = Style.medium; setTextColor(Style.TEXT)
+            setPadding(0, 0, 0, dp(8f))
         })
         card.addView(chips(listOf("135", "半格", "6×4.5", "6×6", "6×7", "6×9"), { values[Settings.FORMAT].toInt() }) { i ->
             values[Settings.FORMAT] = i.toFloat(); refreshControls()
@@ -549,14 +599,17 @@ class TuneActivity : ComponentActivity() {
         }.let { if (it.config == Bitmap.Config.ARGB_8888) it else it.copy(Bitmap.Config.ARGB_8888, false) }
     }.getOrNull()
 
+    /** The film (and paper) under the bench, how many of its values are moved here, the preset the camera came from. */
     private fun syncRecipe() {
-        val film = org.photoall.film.ui.CanisterView.displayName(FilmEngine.filmStocks.getOrNull(values["film"].toInt()) ?: "")
+        val film = org.photoall.film.settings.Recipe.filmName(values)
         val paper = org.photoall.film.settings.LookFamilies.paperName(FilmEngine.papers.getOrNull(values["paper"].toInt()) ?: "")
+        val n = org.photoall.film.settings.Recipe.changes(values).size
+        val from = org.photoall.film.settings.Recipe.from(this, values)?.let { (p, still) -> " · 来自预设「${p.name}」" + if (still) "" else "（已修改）" } ?: ""
         recipeLine.text = when {
             !values.flag(Settings.FILM_ON) -> "当前：直出（胶片模拟关，在相机上开）"
             values.flag(Settings.PRINT_ON) -> "当前：$film · $paper"
             else -> "当前：$film · 直接扫描"
-        }
+        } + (if (n > 0) " · 调参台改了 $n 项" else " · 调参台未改动") + from
     }
 
     /** 应用到拍摄 lit while something here differs from the camera's settings. */
@@ -567,47 +620,39 @@ class TuneActivity : ComponentActivity() {
     }
 
     /**
-     * 存为预设: the parameters on the bench now (tried or applied) kept under a name, as an
-     * engine preset: the camera's 拍摄设置 switches between them in one tap.
+     * 存为预设: the whole recipe on the bench now (its film, the changes here, paper, LUT,
+     * exposure, frame) kept under a name, with the camera's other presets.
      */
     private fun savePreset() {
-        val count = org.photoall.film.settings.Presets.engine(this).size
-        val field = android.widget.EditText(this).apply {
-            setText("调参 ${count + 1}"); selectAll()
-            setSingleLine(); textSize = 16f
-            setTextColor(Style.TEXT); setHintTextColor(Style.TEXT_3)
-            hint = "给这套参数起个名字"
-        }
-        val box = FrameLayout(this).apply {
-            setPadding(dp(22f), dp(8f), dp(22f), 0)
-            addView(field, FrameLayout.LayoutParams(-1, -2))
-        }
-        val dialog = android.app.AlertDialog.Builder(this)
-            .setTitle("存为引擎预设")
-            .setMessage("存下现在调参台上的全部引擎参数（含降噪），不含胶卷与相纸。之后在拍摄设置的「引擎参数」里一键切换。")
-            .setView(box)
-            .setPositiveButton("保存") { _, _ ->
-                val name = field.text.toString().trim().ifEmpty { "调参 ${count + 1}" }.take(16)
-                org.photoall.film.settings.Presets.add(this, name, values, org.photoall.film.settings.Presets.ENGINE_PARTS, remember = false)
-                Toast.makeText(this, "已存为预设「$name」：在拍摄设置的「引擎参数」里切换", Toast.LENGTH_LONG).show()
-            }
-            .setNegativeButton("取消", null)
-            .create()
-        dialog.setOnShowListener {
-            field.requestFocus()
-            dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
-        }
-        dialog.show()
+        val count = org.photoall.film.settings.Presets.list(this).size
+        org.photoall.film.settings.SettingsSheets.showInputSheet(
+            context = this,
+            title = "存为预设",
+            message = "整套存下：胶卷、调参台的改动、相纸、LUT、曝光与边框。之后在相机的预设里一键套用，整套换上。",
+            initialText = "预设 ${count + 1}",
+            hint = "给这套参数起个名字",
+            confirmLabel = "保存",
+            onConfirm = { raw ->
+                val name = raw.trim().ifEmpty { "预设 ${count + 1}" }.take(16)
+                org.photoall.film.settings.Presets.add(this, name, values, org.photoall.film.settings.Presets.Part.values().toSet(), remember = false)
+                Toast.makeText(this, "已存为预设「$name」：在相机的预设里套用", Toast.LENGTH_LONG).show()
+            },
+        )
     }
 
-    /** The tuned settings become the camera's. */
+    /**
+     * The tuned settings become the camera's: the 调参台's changes over its film (kept there
+     * when the film is changed; no preset is made of them unless 存为预设 is asked).
+     */
     private fun applyToCamera() {
         val changedKeys = local.filter { (k, v) -> store[k] != v }
         for ((k, v) in changedKeys) store[k] = v
         local.clear()
         refreshControls()
         syncApply()
-        Toast.makeText(this, if (changedKeys.isEmpty()) "参数和相机一致，没有要应用的" else "已应用 ${changedKeys.size} 项：接下来拍的照片按这套参数冲洗", Toast.LENGTH_LONG).show()
+        if (changedKeys.isEmpty()) { Toast.makeText(this, "参数和相机一致，没有要应用的", Toast.LENGTH_LONG).show(); return }
+        val n = org.photoall.film.settings.Recipe.changes(store).size
+        Toast.makeText(this, "已应用 ${changedKeys.size} 项：相机现在在「${org.photoall.film.settings.Recipe.filmName(store)}」上改了 $n 项，换胶卷时会保留", Toast.LENGTH_LONG).show()
     }
 
     /** The frame round the picture in the plain themes: the panel colour, a hairline, crop marks in the accent. */
@@ -649,6 +694,6 @@ class TuneActivity : ComponentActivity() {
                 setting.key in setOf(Settings.BALANCE, Settings.PUSH, Settings.FORMAT, Settings.RAW_DENOISE, Settings.CHROMA_NR))
 
         /** The look first, the darkroom's finer steps after, the RAW denoise last. */
-        val ORDER = listOf("颗粒", "胶片", "光学", "光晕", "耦合剂", "冲印", "放大机滤色", "预闪", "扫描", "尺度", "光源", "相机")
+        val ORDER = listOf("颗粒", "胶片", "光学", "光晕", "耦合剂", "冲印", "放大机滤色", "预闪", "扫描", "尺度", "光源", "降噪")
     }
 }

@@ -1,12 +1,24 @@
 # build outputs
 /build/
+.build/
+.env/
 android/.gradle/
 android/.kotlin/
 android/build/
 android/app/build/
+android/app/build_old/
 android/app/.cxx/
+web/node_modules
+web/node_modules/
+/BUG/
+/compare_spektrafilm/
+/handoff/
 *.apk
 *.aab
+*.aar
+*.idsig
+*.class
+*.pyc
 
 # machine-specific
 android/local.properties

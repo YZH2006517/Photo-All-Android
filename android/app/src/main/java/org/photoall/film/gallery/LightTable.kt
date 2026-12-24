@@ -25,6 +25,7 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -191,7 +192,24 @@ class LightTable(context: Context) : View(context) {
     // ===== state from the activity ===========================================================
 
     /** A new roll: frames placed already (by the activity, from what it saved), the view fitted. */
-    fun show(frames: List<Frame>, mode: Mode, current: Frame?, savedView: FloatArray?, intro: Boolean) {
+    /**
+     * The intro held until the pictures are in ([startIntro]): dealt while still decoding, the
+     * pieces came in as blanks and their photos popped in a batch at a time.
+     */
+    var introWaiting = false
+        private set
+    /** Something moving on the table (the glass over it waits to bend it). */
+    val animating get() = introPlaying || stowPlaying || introWaiting
+
+    fun startIntro() {
+        if (!introWaiting) return
+        introWaiting = false
+        introPlaying = ValueAnimator.areAnimatorsEnabled()
+        introStart = android.os.SystemClock.uptimeMillis(); dealOrder = null
+        invalidate()
+    }
+
+    fun show(frames: List<Frame>, mode: Mode, current: Frame?, savedView: FloatArray?, intro: Boolean, waitForPictures: Boolean = false) {
         stop()
         scroller.forceFinished(true)
         this.frames = frames
@@ -203,8 +221,10 @@ class LightTable(context: Context) : View(context) {
         if (width > 0) fitView()
         layoutStrip()
         if (mode == Mode.STRIP) scrollStripTo(this.current, animate = false)
-        introPlaying = intro && ValueAnimator.areAnimatorsEnabled() && frames.isNotEmpty()
-        introStart = android.os.SystemClock.uptimeMillis() + 60
+        val dealt = intro && ValueAnimator.areAnimatorsEnabled() && frames.isNotEmpty()
+        introWaiting = dealt && waitForPictures
+        introPlaying = dealt && !waitForPictures
+        introStart = android.os.SystemClock.uptimeMillis() + 60; dealOrder = null
         this.current?.let(onCurrent)
         invalidate()
     }
@@ -235,7 +255,7 @@ class LightTable(context: Context) : View(context) {
         mode = m
         if (m == Mode.STRIP) scrollStripTo(current, animate = false)
         introPlaying = ValueAnimator.areAnimatorsEnabled()
-        introStart = android.os.SystemClock.uptimeMillis()
+        introStart = android.os.SystemClock.uptimeMillis(); dealOrder = null
         invalidate()
     }
 
@@ -317,7 +337,7 @@ class LightTable(context: Context) : View(context) {
             viewY = 16 * d - (frames.minOfOrNull { it.y - pieceHalfH(it) } ?: 0f) * viewScale
         }
         introPlaying = ValueAnimator.areAnimatorsEnabled()
-        introStart = android.os.SystemClock.uptimeMillis()
+        introStart = android.os.SystemClock.uptimeMillis(); dealOrder = null
         onArranged()
         invalidate()
     }
@@ -570,6 +590,7 @@ class LightTable(context: Context) : View(context) {
 
     private fun drawScene(c: Canvas, inLens: Boolean, now: Long) {
         if (frames.isEmpty()) return
+        if (introWaiting) return // the bare table until the pieces are dealt
         var introDone = true
         if (mode == Mode.TABLE && stowed) {
             if (!stowPlaying) return
@@ -590,10 +611,24 @@ class LightTable(context: Context) : View(context) {
                 c.restore()
             }
         } else if (mode == Mode.TABLE) {
-            for ((i, f) in frames.sortedBy { it.z }.withIndex()) {
+            val order = frames.sortedBy { it.z }
+            // the deal: only the pieces in view, one quick wave. In z order with the ones out of
+            // view taking their turns too, the table sat still while those landed out of sight and
+            // the rest came after: two batches with a stop between.
+            if (introPlaying && !inLens && dealOrder == null) {
+                val seen = HashMap<Frame, Int>()
+                for (f in order) {
+                    pieceRect(f, pieceR, imageR)
+                    if (pieceR.bottom > 0f && pieceR.top < height && pieceR.right > 0f && pieceR.left < width) seen[f] = seen.size
+                }
+                dealOrder = seen
+                dealStep = min(18f, 260f / max(1, seen.size))
+            }
+            for (f in order) {
                 var t = 1f
                 if (introPlaying && !inLens) {
-                    t = ((now - introStart - i * 22f) / 420f).coerceIn(0f, 1f)
+                    val i = dealOrder?.get(f)
+                    t = if (i == null) 1f else ((now - introStart - i * dealStep) / 420f).coerceIn(0f, 1f)
                     if (t < 1f) introDone = false
                 }
                 pieceRect(f, pieceR, imageR)
@@ -618,8 +653,16 @@ class LightTable(context: Context) : View(context) {
             }
             drawStrip(c, lift, inLens)
         }
-        if (!inLens && introDone) introPlaying = false
+        if (!inLens && introDone) { introPlaying = false; dealOrder = null }
     }
+
+    /** This deal's order among the pieces in view (made at its first frame), and its step, ms. */
+    private var dealOrder: Map<Frame, Int>? = null
+    private var dealStep = 18f
+
+    // the pieces' soft shadows: one blur per size (a new one each frame was drawn anew each frame)
+    private val shadowBlurs = HashMap<Int, BlurMaskFilter>()
+    private fun shadowBlur(r: Float) = shadowBlurs.getOrPut(r.roundToInt()) { BlurMaskFilter(r.roundToInt().coerceAtLeast(1).toFloat(), BlurMaskFilter.Blur.NORMAL) }
 
     private fun drawPiece(c: Canvas, f: Frame, piece: RectF, image: RectF, vertical: Boolean, inLens: Boolean) {
         val short = min(image.width(), image.height())
@@ -627,7 +670,7 @@ class LightTable(context: Context) : View(context) {
         if (lamp < 0.98f) { // a shadow only once the room light is the light
             shadowPaint.color = 0x55000000
             shadowPaint.alpha = (0x55 * (1 - lamp)).toInt()
-            if (short > 8) shadowPaint.maskFilter = BlurMaskFilter(max(1f, short * 0.05f), BlurMaskFilter.Blur.NORMAL)
+            if (short > 8) shadowPaint.maskFilter = shadowBlur(max(1f, short * 0.05f))
             shadowR.set(piece); shadowR.offset(0f, short * 0.03f)
             c.drawRect(shadowR, shadowPaint)
         }

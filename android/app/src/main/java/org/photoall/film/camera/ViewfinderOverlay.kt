@@ -34,6 +34,9 @@ class ViewfinderOverlay(context: Context) : View(context) {
     /** 0 off, 1 rule of thirds, 2 golden ratio, 3 diagonals, 4 centre cross. */
     var guides = 0
         set(value) { field = value; invalidate() }
+    /** Film format index (0=135 3:2, 1=半格 4:3, 2=645 4:3, 3=6×6 1:1, 4=6×7 5:4, 5=6×9 3:2). */
+    var formatIndex = 0
+        set(value) { if (field != value) { field = value; invalidate() } }
     var info = ""
         set(value) { if (field != value) { field = value; invalidate() } }
 
@@ -140,6 +143,89 @@ class ViewfinderOverlay(context: Context) : View(context) {
         set(v) { field = v; if (!v) eyeBody = null; invalidate() }
     private var eyeBody: android.graphics.drawable.Drawable? = null
 
+    private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xd4070709.toInt()
+        style = Paint.Style.FILL
+    }
+    private val cropFramePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x7affffff
+        style = Paint.Style.STROKE
+        strokeWidth = 1f * density
+    }
+    private val cropTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xd9ffffff.toInt()
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f * density
+    }
+    private val cropTagPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xb8ffffff.toInt()
+        textSize = 9.5f * density
+        typeface = android.graphics.Typeface.create(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD)
+        letterSpacing = 0.08f
+        setShadowLayer(2f * density, 0f, 0f, Color.BLACK)
+    }
+    private val cropRect = android.graphics.RectF()
+
+    /** Computes the active film-format frame centered inside the viewfinder. */
+    private fun computeCropRect(w: Float, h: Float): android.graphics.RectF {
+        val spec = org.photoall.film.settings.Settings.formatSpec(formatIndex)
+        val isPortrait = h >= w
+        val targetAspect = if (isPortrait) spec.shortMm / spec.longMm else spec.longMm / spec.shortMm
+        val viewAspect = w / h.coerceAtLeast(1f)
+        val cw: Float
+        val ch: Float
+        if (viewAspect > targetAspect) {
+            ch = h
+            cw = (h * targetAspect).coerceIn(1f, w)
+        } else {
+            cw = w
+            ch = (w / targetAspect).coerceIn(1f, h)
+        }
+        val left = (w - cw) * 0.5f
+        val top = (h - ch) * 0.5f
+        cropRect.set(left, top, left + cw, top + ch)
+        return cropRect
+    }
+
+    private val inWindow = IntArray(2)
+
+    /** 圣诞: how far in from the viewfinder's sides, and top, the picture begins: what lies on it keeps off the film's lamps. */
+    val filmX: Float get() = if (org.photoall.film.ui.Skin.kind == org.photoall.film.ui.Skin.CHRISTMAS && width > 0) computeCropRect(width.toFloat(), height.toFloat()).left else 0f
+    private val filmY: Float get() = if (org.photoall.film.ui.Skin.kind == org.photoall.film.ui.Skin.CHRISTMAS && width > 0) computeCropRect(width.toFloat(), height.toFloat()).top else 0f
+
+    private fun drawFormatMask(canvas: Canvas, w: Float, h: Float, r: android.graphics.RectF) {
+        if (org.photoall.film.ui.Skin.kind == org.photoall.film.ui.Skin.CHRISTMAS) {
+            // the film round the picture: its own mask, frame and edge print
+            getLocationInWindow(inWindow)
+            org.photoall.film.ui.Christmas.drawGate(canvas, r, w, h, inWindow[0].toFloat(), inWindow[1].toFloat(), density, formatIndex <= 1)
+            return
+        }
+        val hasMask = r.left > 1.5f || r.top > 1.5f || (w - r.right) > 1.5f || (h - r.bottom) > 1.5f
+        if (hasMask) {
+            if (r.top > 0.5f) canvas.drawRect(0f, 0f, w, r.top, maskPaint)
+            if (r.bottom < h - 0.5f) canvas.drawRect(0f, r.bottom, w, h, maskPaint)
+            if (r.left > 0.5f) canvas.drawRect(0f, r.top, r.left, r.bottom, maskPaint)
+            if (r.right < w - 0.5f) canvas.drawRect(r.right, r.top, w, r.bottom, maskPaint)
+            canvas.drawRect(r, cropFramePaint)
+            // Precision corner L-ticks on the optical frame
+            val tick = 10f * density
+            canvas.drawLine(r.left, r.top, r.left + tick, r.top, cropTickPaint)
+            canvas.drawLine(r.left, r.top, r.left, r.top + tick, cropTickPaint)
+            canvas.drawLine(r.right, r.top, r.right - tick, r.top, cropTickPaint)
+            canvas.drawLine(r.right, r.top, r.right, r.top + tick, cropTickPaint)
+            canvas.drawLine(r.left, r.bottom, r.left + tick, r.bottom, cropTickPaint)
+            canvas.drawLine(r.left, r.bottom, r.left, r.bottom - tick, cropTickPaint)
+            canvas.drawLine(r.right, r.bottom, r.right - tick, r.bottom, cropTickPaint)
+            canvas.drawLine(r.right, r.bottom, r.right, r.bottom - tick, cropTickPaint)
+        }
+        val spec = org.photoall.film.settings.Settings.formatSpec(formatIndex)
+        val tag = "${spec.shortName} · ${spec.ratioLabel} · ${spec.exposures}EXP"
+        val tw = cropTagPaint.measureText(tag)
+        val tx = (r.right - tw - 8f * density).coerceAtLeast(8f * density)
+        val ty = (r.bottom - 8f * density).coerceAtLeast(18f * density)
+        canvas.drawText(tag, tx, ty, cropTagPaint)
+    }
+
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
@@ -166,22 +252,25 @@ class ViewfinderOverlay(context: Context) : View(context) {
             }
             return
         }
+        val active = computeCropRect(w, h)
         when (guides) {
-            1 -> grid(canvas, w, h, 1f / 3, 2f / 3)
-            2 -> grid(canvas, w, h, 0.382f, 0.618f)
+            1 -> gridIn(canvas, active, 1f / 3, 2f / 3)
+            2 -> gridIn(canvas, active, 0.382f, 0.618f)
             3 -> {
-                grid(canvas, w, h, 1f / 3, 2f / 3)
-                canvas.drawLine(0f, 0f, w, h, guidePaint)
-                canvas.drawLine(w, 0f, 0f, h, guidePaint)
+                gridIn(canvas, active, 1f / 3, 2f / 3)
+                canvas.drawLine(active.left, active.top, active.right, active.bottom, guidePaint)
+                canvas.drawLine(active.right, active.top, active.left, active.bottom, guidePaint)
             }
             4 -> {
                 val arm = 14 * density
-                canvas.drawLine(w / 2 - arm, h / 2, w / 2 + arm, h / 2, guidePaint)
-                canvas.drawLine(w / 2, h / 2 - arm, w / 2, h / 2 + arm, guidePaint)
+                val cx = active.centerX(); val cy = active.centerY()
+                canvas.drawLine(cx - arm, cy, cx + arm, cy, guidePaint)
+                canvas.drawLine(cx, cy - arm, cx, cy + arm, guidePaint)
             }
         }
-        // 旁轴: the optical finder; its red display takes the readout's place
         val rangefinder = org.photoall.film.ui.Skin.rangefinder
+        drawFormatMask(canvas, w, h, active)
+        // 旁轴: the optical finder; its red display takes the readout's place
         if (rangefinder) org.photoall.film.camera.Rangefinder.draw(canvas, w, h, density, rfFocal, rfSeconds, rfMeter)
         if (!rangefinder && info.isNotEmpty() && readoutAlpha > 0.01f) faded(canvas, readoutAlpha) { drawReadout(canvas) }
         histogram?.let { h -> if (histogramAlpha > 0.01f) faded(canvas, histogramAlpha) { drawHistogram(canvas, h) } }
@@ -225,6 +314,8 @@ class ViewfinderOverlay(context: Context) : View(context) {
      * The live readout as a glass pill: each part's name small and grey ("ISO", "胶片 ISO"),
      * its value in bold figures; "手动" as an amber tag.
      */
+    private val chipGlass by lazy { org.photoall.film.ui.GlassKey(density) }
+
     private fun drawReadout(canvas: Canvas, centerX: Float = -1f, topY: Float = -1f) {
         val parts = info.split(" · ").map { it.trim() }.filter { it.isNotEmpty() }
         val pad = 8 * density
@@ -243,15 +334,11 @@ class ViewfinderOverlay(context: Context) : View(context) {
             width += valuePaint.measureText(p.second)
         }
         width += pad
-        val left = if (centerX >= 0f) centerX - width / 2 else 10 * density
-        val top = if (topY >= 0f) topY else 10 * density
+        val left = if (centerX >= 0f) centerX - width / 2 else 10 * density + filmX
+        val top = if (topY >= 0f) topY else 10 * density + filmY
         chipRect.set(left, top, left + width, top + 22 * density)
-        chipPaint.color = 0x8c000000.toInt()
-        canvas.drawRoundRect(chipRect, 11 * density, 11 * density, chipPaint)
-        chipPaint.style = Paint.Style.STROKE
-        chipPaint.strokeWidth = density * 0.8f
-        chipPaint.color = 0x22ffffff
-        canvas.drawRoundRect(chipRect, 11 * density, 11 * density, chipPaint)
+        // clear glass on the picture (see GlassKey): a little more shade than a key, its figures small
+        chipGlass.draw(canvas, chipRect, 11 * density, shade = 0x40000000)
         chipPaint.style = Paint.Style.FILL
         var x = left + pad
         val base = top + 15.5f * density
@@ -365,7 +452,7 @@ class ViewfinderOverlay(context: Context) : View(context) {
 
     /** Where the histogram is drawn (empty when it is off). */
     fun histogramRect(): android.graphics.RectF =
-        if (histogram != null) android.graphics.RectF(width - 130 * density, 10 * density, width - 10 * density, 66 * density)
+        if (histogram != null) android.graphics.RectF(width - 130 * density - filmX, 10 * density + filmY, width - 10 * density - filmX, 66 * density + filmY)
         else android.graphics.RectF()
 
     /** The readout and the histogram give way (fade) while a strip lies over them. */
@@ -384,13 +471,14 @@ class ViewfinderOverlay(context: Context) : View(context) {
     private fun drawHistogram(canvas: Canvas, h: PreviewMeter.Histogram) {
         val ht = 56 * density
         // top right: the bottom edge holds the lens buttons
-        histogramPainter.draw(canvas, h, width - 130 * density, 10 * density, 120 * density, ht)
+        histogramPainter.draw(canvas, h, width - 130 * density - filmX, 10 * density + filmY, 120 * density, ht)
     }
 
-    private fun grid(canvas: Canvas, w: Float, h: Float, a: Float, b: Float) {
+    private fun gridIn(canvas: Canvas, r: android.graphics.RectF, a: Float, b: Float) {
+        val rw = r.width(); val rh = r.height()
         for (f in floatArrayOf(a, b)) {
-            canvas.drawLine(w * f, 0f, w * f, h, guidePaint)
-            canvas.drawLine(0f, h * f, w, h * f, guidePaint)
+            canvas.drawLine(r.left + rw * f, r.top, r.left + rw * f, r.bottom, guidePaint)
+            canvas.drawLine(r.left, r.top + rh * f, r.right, r.top + rh * f, guidePaint)
         }
     }
 }

@@ -57,7 +57,8 @@ class StudioEntry(context: Context) : View(context) {
     private val mono = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
 
     /** Which face: 0-4 the themes, 5.. the camera styles (Style.themeIndex). */
-    private val face = if (Skin.active) 4 + Skin.kind else Style.themeIndex.coerceIn(0, 4)
+    // 经典 wears the default theme's glass face (it is glass now too)
+    private val face = if (Skin.active && Skin.kind != Skin.CAMERA) 4 + Skin.kind else if (Skin.active) 0 else Style.themeIndex.coerceIn(0, 4)
 
     init {
         isClickable = true
@@ -73,6 +74,25 @@ class StudioEntry(context: Context) : View(context) {
 
     private val moving get() = !Skin.calm && isAttachedToWindow && isShown && windowVisibility == VISIBLE
 
+    /**
+     * Glass (the default theme): the capsule as liquid glass, a thick clear pane over its
+     * scene: what is inside bends inward towards the rim, magnified a touch, a hair of
+     * colour split at the edge, light caught along the top rim and glowing up from the
+     * bottom one (Android 13+; before it the frosted pane alone).
+     */
+    private fun liquid(w: Int, h: Int) {
+        if (android.os.Build.VERSION.SDK_INT < 33 || w <= 0 || h <= 0) return
+        runCatching {
+            val rs = android.graphics.RuntimeShader(LIQUID)
+            val lip = 2 * d
+            rs.setFloatUniform("box", lip, lip, w - lip, h - lip)
+            rs.setFloatUniform("radius", (h - 2 * lip) / 2f)
+            rs.setFloatUniform("edge", (h - 2 * lip) * 0.42f)
+            rs.setFloatUniform("bend", 7f * d)
+            setRenderEffect(android.graphics.RenderEffect.createRuntimeShaderEffect(rs, "content"))
+        }.onFailure { android.util.Log.w("StudioEntry", "liquid glass", it) }
+    }
+
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(visibility)
         if (visibility == VISIBLE) invalidate()
@@ -80,6 +100,7 @@ class StudioEntry(context: Context) : View(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+
         under?.recycle(); over?.recycle(); under = null; over = null
     }
 
@@ -93,6 +114,7 @@ class StudioEntry(context: Context) : View(context) {
     override fun onDraw(c: Canvas) {
         val w = width.toFloat(); val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
+        if (face == 0 && Style.glass) { flat(c, w, h); return }
         val t = if (Skin.calm) 3.1f else ((System.nanoTime() - born) / 1e9).toFloat()
         val lip = 2 * d
         r.set(lip, lip, w - lip, h - lip)
@@ -115,6 +137,7 @@ class StudioEntry(context: Context) : View(context) {
             6 -> lensScene(c, t)
             7 -> comicScene(c, t)
             9 -> finderScene(c, t)
+            10 -> filmScene(c, t)
             else -> latticeScene(c, t)
         }
         if (pressed) { p.shader = null; p.color = 0x26000000; c.drawRect(win, p) }
@@ -123,11 +146,42 @@ class StudioEntry(context: Context) : View(context) {
         if (moving) postInvalidateDelayed(33)
     }
 
+    private val pane by lazy { Style.Glass(d, 0x1fffffff, 999f) }
+    private val faded = Paint().apply {
+        colorFilter = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix().apply { setSaturation(0.55f) })
+        alpha = 225
+    }
+
+    /**
+     * Glass (the default theme), flat: a frosted pill and in it the film in use, its 3D
+     * cartridge lying on its side, its colours softened. Still; looked at again now and
+     * then for a change of film.
+     */
+    private fun flat(c: Canvas, w: Float, h: Float) {
+        val lip = 2 * d
+        r.set(lip, lip, w - lip, h - lip)
+        pane.state = drawableState
+        pane.setBounds(r.left.toInt(), r.top.toInt(), r.right.toInt(), r.bottom.toInt())
+        pane.callback = this
+        pane.draw(c)
+        val store = org.photoall.film.settings.SettingsStore(context)
+        val name = if (store.flag(org.photoall.film.settings.Settings.FILM_ON))
+            org.photoall.film.settings.FilmLab.stockName(store) ?: org.photoall.film.engine.FilmEngine.filmStocks.getOrNull(store["film"].toInt()) ?: "" else ""
+        val stock = name.ifBlank { "kodak portra 400" }
+        // lying down: the cartridge's height runs across the pill
+        val len = minOf(r.width() * 0.62f, r.height() * 1.9f)
+        c.saveLayer(r.left, r.top, r.right, r.bottom, faded)
+        c.rotate(-90f, r.centerX(), r.centerY())
+        CartridgeSprites.draw(c, r.centerX(), r.centerY() + len / 2, len, stock, shadow = 0f) { invalidate() }
+        c.restore()
+        if (moving) postInvalidateDelayed(1500)
+    }
+
     private fun layer(draw: (Canvas) -> Unit): Bitmap? = runCatching {
         Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { draw(Canvas(it)) }
     }.getOrNull()
 
-    private fun bezelWidth() = when (face) { 7 -> 3.2f * d; 2, 8 -> 2.2f * d; else -> 2.6f * d }
+    private fun bezelWidth() = if (face == 0 && Style.glass) 1.4f * d else when (face) { 7 -> 3.2f * d; 2, 8 -> 2.2f * d; else -> 2.6f * d }
 
     /** The still part under the scene: the window's ground, its texture. */
     private fun background(c: Canvas) {
@@ -135,7 +189,10 @@ class StudioEntry(context: Context) : View(context) {
         c.save()
         clip.reset(); clip.addRoundRect(win, wr, wr, Path.Direction.CW); c.clipPath(clip)
         when (face) {
-            0 -> { vertical(c, 0xff1d1915.toInt(), 0xff0c0a08.toInt()); grain(c, 0x14ffffff, 900, 7) }
+            0 -> if (Style.glass) {
+                // glass: the ground shows through a frosted pane
+                p.color = 0x24ffffff; c.drawRect(win, p)
+            } else { vertical(c, 0xff1d1915.toInt(), 0xff0c0a08.toInt()); grain(c, 0x14ffffff, 900, 7) }
             1 -> {
                 vertical(c, 0xff1a0605.toInt(), 0xff0a0202.toInt())
                 // darkroom tiles on the wall
@@ -153,6 +210,7 @@ class StudioEntry(context: Context) : View(context) {
             6 -> { p.shader = leather; c.drawRect(win, p); p.shader = null }
             7 -> { p.color = 0xffffffff.toInt(); c.drawRect(win, p) }
             9 -> vertical(c, 0xff1c2129.toInt(), 0xff08090b.toInt()) // dusk through the finder
+            10 -> night(c)
             else -> {
                 vertical(c, 0xfff1eee6.toInt(), 0xffe4e0d4.toInt())
                 line.color = 0x1a121212; line.strokeWidth = 0.5f * d
@@ -198,6 +256,15 @@ class StudioEntry(context: Context) : View(context) {
                 return
             }
         }
+        if (face == 0 && Style.glass) { // glass: a rim of light, no metal
+            line.shader = LinearGradient(0f, r.top, 0f, r.bottom, intArrayOf(0x66ffffff, 0x14ffffff, 0x0affffff, 0x33ffffff),
+                floatArrayOf(0f, 0.35f, 0.7f, 1f), Shader.TileMode.CLAMP)
+            line.color = OPAQUE; line.strokeWidth = 1f * d
+            c.drawRoundRect(RectF(r.left + 0.5f * d, r.top + 0.5f * d, r.right - 0.5f * d, r.bottom - 0.5f * d), rr, rr, line)
+            line.shader = null
+            glass(c, 0.55f)
+            return
+        }
         // a machined bezel: metal lit from above, a dark seat inside it
         val (lit, dark) = when (face) {
             0 -> 0xff8a6a3a.toInt() to 0xff2a2016.toInt()
@@ -205,6 +272,7 @@ class StudioEntry(context: Context) : View(context) {
             3 -> 0xfff0d79a.toInt() to 0xff5a4318.toInt()
             4 -> 0xfffbfdff.toInt() to 0xff5b636c.toInt()
             5 -> 0xffd9b866.toInt() to 0xff5e4416.toInt()
+            10 -> 0xffe3e9f1.toInt() to 0xff4a586e.toInt() // the cartridge's steel
             else -> 0xffe8e7e2.toInt() to 0xff3c3b38.toInt()
         }
         path.reset(); path.addRoundRect(r, rr, rr, Path.Direction.CW)
@@ -842,6 +910,47 @@ class StudioEntry(context: Context) : View(context) {
         org.photoall.film.camera.Rangefinder.figures(c, cx + shift, fb, H * 0.16f, s)
     }
 
+    /** 圣诞: the night's blue; the film is drawn over it. */
+    private fun night(c: Canvas) {
+        vertical(c, 0xff0a2348.toInt(), 0xff2c5c98.toInt())
+        p.color = 0xffdfe9f5.toInt()
+        c.drawOval(win.left - win.width() * 0.2f, win.bottom - win.height() * 0.2f, win.right + win.width() * 0.2f, win.bottom + win.height() * 0.5f, p)
+    }
+
+    /** The roll standing in the snow, its film drawn out past the word, slowly winding on. */
+    private fun filmScene(c: Canvas, t: Float) {
+        val H = win.height()
+        val b = Christmas.strip
+        val can = Christmas.cartridge
+        if (b != null) {
+            val fh = H * 0.66f
+            val fw = fh * b.width / b.height
+            val top = win.centerY() - fh / 2
+            var x = win.left + H * 0.5f - (t * 0.028f % 1f) * fw
+            c.save()
+            c.clipRect(win.left + H * 0.62f, win.top, win.right, win.bottom)
+            while (x < win.right) { tmp.set(x, top, x + fw, top + fh); c.drawBitmap(b, null, tmp, picture); x += fw }
+            // where the word lies
+            p.shader = LinearGradient(win.left, 0f, win.right, 0f, intArrayOf(0x40140602, 0x73140602, 0x33140602), floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+            c.drawRect(win.left, top, win.right, top + fh, p)
+            p.shader = null
+            c.restore()
+        }
+        if (can != null) {
+            val ch = H * 1.02f
+            val cw = ch * can.width / can.height
+            tmp.set(win.left + H * 0.66f - cw / 2, win.centerY() - ch * 0.5f, win.left + H * 0.66f + cw / 2, win.centerY() + ch * 0.5f)
+            c.drawBitmap(can, null, tmp, picture)
+        }
+        for (i in 0 until 16) {
+            val z = 0.4f + 0.6f * ((i * 0.377f) % 1f)
+            val u = (t * (0.05f + 0.06f * z) + (i * 0.7548f) % 1f) % 1f
+            p.color = alpha(0xffffffff.toInt(), 0.35f + 0.4f * z)
+            c.drawCircle(win.left + win.width() * ((i * 0.618034f) % 1f) + H * 0.05f * sin(t + i), win.top + H * u, (0.4f + 0.6f * z) * d, p)
+        }
+    }
+    private val picture = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
     private fun lensScene(c: Canvas, t: Float) {
         val H = win.height()
         val cx = win.centerX(); val cy = win.centerY()
@@ -1081,3 +1190,38 @@ class StudioEntry(context: Context) : View(context) {
         p.color = ultra; c.drawCircle(ox, oy, 1.2f * d, p)
     }
 }
+
+private const val LIQUID = """
+    uniform shader content;
+    uniform float4 box;
+    uniform float radius;
+    uniform float edge;
+    uniform float bend;
+    float sd(float2 p, float2 b, float r) {
+        float2 q = abs(p) - b + r;
+        return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    }
+    half4 main(float2 p) {
+        float2 c = (box.xy + box.zw) * 0.5;
+        float2 h = (box.zw - box.xy) * 0.5;
+        float2 lp = p - c;
+        float d = sd(lp, h, radius);
+        if (d > 0.0) return content.eval(p);
+        float t = clamp(1.0 + d / edge, 0.0, 1.0);
+        float2 n = float2(sd(lp + float2(1, 0), h, radius) - sd(lp - float2(1, 0), h, radius),
+                          sd(lp + float2(0, 1), h, radius) - sd(lp - float2(0, 1), h, radius));
+        n = n / max(length(n), 1e-4);
+        float k = t * t * t * bend;
+        float2 q = c + lp * 0.94 - n * k;
+        half4 col = content.eval(q);
+        col.r = content.eval(q - n * k * 0.3).r;
+        col.b = content.eval(q + n * k * 0.3).b;
+        // light on the rim: bright along the top, a softer glow up from the bottom
+        float top = pow(t, 6.0) * max(0.0, -n.y);
+        float bottom = pow(t, 5.0) * max(0.0, n.y);
+        col.rgb += half3(0.55 * top + 0.22 * bottom);
+        // the pane's body: a faint cool lift over the middle
+        col.rgb = mix(col.rgb, half3(1.0), half(0.05 + 0.08 * t));
+        return half4(col.rgb, max(col.a, half(0.9)));
+    }
+"""

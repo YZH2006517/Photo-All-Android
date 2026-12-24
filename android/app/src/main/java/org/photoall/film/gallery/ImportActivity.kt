@@ -3,7 +3,6 @@ package org.photoall.film.gallery
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.ImageDecoder
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
@@ -15,20 +14,22 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import org.photoall.film.engine.DevelopOptions
-import org.photoall.film.engine.Digicam
 import org.photoall.film.engine.FilmEngine
+import org.photoall.film.export.ExportQueue
+import org.photoall.film.export.ExportQueueActivity
+import org.photoall.film.export.ExportSheet
+import org.photoall.film.export.ExportSpec
 import org.photoall.film.settings.LookFamilies
 import org.photoall.film.settings.LutLibrary
 import org.photoall.film.settings.Setting
 import org.photoall.film.settings.SettingValues
 import org.photoall.film.settings.Settings
 import org.photoall.film.settings.SettingsPanel
+import org.photoall.film.settings.SettingsSheets
 import org.photoall.film.settings.SettingsStore
 import org.photoall.film.ui.CanisterView
 import org.photoall.film.ui.Haptics
@@ -36,24 +37,25 @@ import org.photoall.film.ui.Icon
 import org.photoall.film.ui.LookPicker
 import org.photoall.film.ui.RulerDial
 import org.photoall.film.ui.Segmented
+import org.photoall.film.ui.Space
 import org.photoall.film.ui.Style
 import org.photoall.film.ui.Swatch
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
-import kotlin.random.Random
 
 /**
- * Developing the user's own pictures: the system photo picker first, then the picture over
- * a dark ground with the camera's look strip on it (film, paper or LUT, by family), the
- * exposure and the LUT's strength below, and one button that develops every picture chosen
- * with that recipe into the album. The preview is the engine's own develop, small.
+ * Developing the user's own pictures: the system photo picker first, then the picture, with one
+ * set of controls under it at a time (胶卷, 相纸, LUT: the look strip; 调整: one value on one
+ * ruler), the file's format and one button that sends every picture chosen to be developed with
+ * that recipe. What is set once and left (胶片色彩, 测光, 边框, 参数) waits behind ⋯ in the title bar.
+ * The preview is the engine's own develop, small.
  */
 class ImportActivity : ComponentActivity() {
     private val worker = Executors.newSingleThreadExecutor()
-    private var engine: FilmEngine? = null
+    private val developer by lazy { PictureDeveloper(this) }
+    /** The thumbnails of a long choice, off the preview's thread. */
+    private val thumbWorker = Executors.newSingleThreadExecutor()
     private lateinit var store: SettingsStore
     private lateinit var haptics: Haptics
 
@@ -76,16 +78,13 @@ class ImportActivity : ComponentActivity() {
     private var tint = 0f
     private var restore = 1f
     private var edr = 1.5f
-    private lateinit var tuneBox: LinearLayout
-    private lateinit var tuneToggle: TextView
     /** 测光: the develop's own exposure judgement (a RAW metered to mid-grey, a picture's scene restore exposure); off, the picture's own brightness. */
     private var meter = true
-    private lateinit var meterChip: TextView
-    /** The pictures just developed, each to the border page in turn (see [FrameActivity.BLANK]). */
-    private val toFrame = java.util.Collections.synchronizedList(mutableListOf<Intent>())
+    /** 导出: the file the develops leave as, kept between imports. */
+    private var spec = ExportSpec()
+    private lateinit var formatName: TextView
+    private lateinit var formatSpace: TextView
     private var framed = false
-    private lateinit var frameChip: TextView
-    private lateinit var colourChips: List<TextView>
     private lateinit var scope: ScopeView
 
     private lateinit var preview: ImageView
@@ -96,15 +95,16 @@ class ImportActivity : ComponentActivity() {
     private lateinit var groupTabs: LinearLayout
     private lateinit var groupScroll: HorizontalScrollView
     private lateinit var pages: Segmented
-    private lateinit var strengthRow: View
-    private lateinit var strength: SeekBar
-    private lateinit var strengthValue: TextView
-    private lateinit var evDial: RulerDial
-    private lateinit var evValue: TextView
+    /** 调整: the values, the one in hand and the ruler it is set on. */
+    private lateinit var adjustPane: LinearLayout
+    private lateinit var adjustKeys: List<AdjustKey>
+    private lateinit var ruler: RulerDial
+    private var inHand = 0
     private lateinit var developButton: TextView
-    private lateinit var adjustButton: TextView
     private lateinit var root: LinearLayout
     private lateinit var pickerStrip: LinearLayout
+    /** Where the look strip and 调整 take turns: one height, so the picture never moves. */
+    private lateinit var slot: FrameLayout
     private lateinit var mainPanel: LinearLayout
     private var paramsPanel: SettingsPanel? = null
     private var bottomInset = 0
@@ -137,7 +137,7 @@ class ImportActivity : ComponentActivity() {
         override fun handleOnBackPressed() = hideParams()
     }
     private lateinit var recipeLine: TextView
-
+    private var currentMegapixels = 0f // the picture's, as it will be exported
     private var source: Bitmap? = null      // the picture shown, small
     /** The picture's RAW (a DNG from the phone's own camera), developed as RAW; null for a JPEG/HEIC. */
     private var sourceDng: java.nio.ByteBuffer? = null
@@ -148,9 +148,140 @@ class ImportActivity : ComponentActivity() {
     private var groupOf: (Int) -> String? = { null }
     private var shownGroup: String? = null
 
-    private val pick = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX)) { chosen ->
+    private val pick = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(pickLimit())) { chosen ->
         if (chosen.isNotEmpty()) choose(chosen)
-        else if (uris.isEmpty()) finish()
+        else if (uris.isEmpty()) offerSources(firstTime = true)
+    }
+
+    private val albums = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val chosen = org.photoall.film.collage.PhotoPickerActivity.urisOf(result.data)
+        if (chosen.isNotEmpty()) choose(chosen.take(MAX))
+        else if (uris.isEmpty()) offerSources(firstTime = true)
+    }
+
+    private fun pickAllAlbums() = runCatching {
+        albums.launch(
+            org.photoall.film.collage.PhotoPickerActivity.multiple(this, "手机相册", MAX)
+                .putExtra(org.photoall.film.collage.PhotoPickerActivity.EXTRA_ALL, true),
+            org.photoall.film.ui.PageMotion.openCompat(this),
+        )
+    }.onFailure { pickPictures() }
+
+    // camera RAW files (NEF, CR3, ARW…) are not pictures to the photo picker: the file picker
+    private val pickRaw = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { chosen ->
+        if (chosen.isNotEmpty()) choose(chosen.take(MAX))
+        else if (uris.isEmpty()) offerSources(firstTime = true)
+    }
+
+    private fun pickRawFiles() = runCatching {
+        pickRaw.launch(arrayOf("image/*", "application/octet-stream"))
+    }.onFailure { busy.text = "打不开文件选择器"; busy.visibility = View.VISIBLE }
+
+    /** 相册选图 or 选 RAW 文件; [firstTime] when nothing is chosen yet (then 返回 leaves). */
+    private fun offerSources(firstTime: Boolean) {
+        val queued = ExportQueue.snapshot().isNotEmpty()
+        if (firstTime) { busy.text = "请选择待冲洗照片"; busy.visibility = View.VISIBLE }
+        val darkGlass = Style.glass && !Style.palette.light
+        fun dp(v: Float) = Style.dp(this, v)
+        var pickedAction = false
+        SettingsSheets.showCustomSheet(
+            context = this,
+            title = if (firstTime) "导入冲洗" else "更换照片",
+            subtitle = "支持 JPG · HEIC · DNG 及相机 RAW 底片",
+            onClosed = { if (firstTime && !pickedAction && uris.isEmpty()) finish() },
+        ) { content, close ->
+            fun sourceCard(
+                kind: Icon.Kind,
+                title: String,
+                desc: String,
+                primary: Boolean = false,
+                onClick: () -> Unit,
+            ): View {
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(18f).toFloat()
+                        if (primary) {
+                            setColor(if (darkGlass) (Style.ACCENT and 0x00FFFFFF) or 0x26000000 else (Style.ACCENT and 0x00FFFFFF) or 0x1c000000)
+                            setStroke(dp(1f).coerceAtLeast(1), (Style.ACCENT and 0x00FFFFFF) or 0x66000000)
+                        } else {
+                            setColor(if (darkGlass) 0x12ffffff else if (Style.palette.light) 0xfff3f4f7.toInt() else Style.SURFACE_2)
+                            setStroke(dp(0.75f).coerceAtLeast(1), if (darkGlass) 0x16ffffff else if (Style.palette.light) 0x10121826 else Style.HAIRLINE)
+                        }
+                    }
+                    Style.pressable(this)
+                    setOnClickListener {
+                        pickedAction = true
+                        haptics.play(Haptics.Event.SEGMENT)
+                        close()
+                        onClick()
+                    }
+                }
+                val iconBox = FrameLayout(this).apply {
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(12f).toFloat()
+                        setColor(if (primary) Style.ACCENT else if (darkGlass) 0x1affffff else 0x14000000)
+                    }
+                    addView(ImageView(this@ImportActivity).apply {
+                        setImageDrawable(Icon(kind, if (primary) Style.ON_ACCENT else Style.TEXT, 1.8f))
+                    }, FrameLayout.LayoutParams(dp(20f), dp(20f), Gravity.CENTER))
+                }
+                card.addView(iconBox, LinearLayout.LayoutParams(dp(40f), dp(40f)).apply { marginEnd = dp(12f) })
+                val textCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                textCol.addView(TextView(this).apply {
+                    text = title
+                    textSize = 15.5f
+                    typeface = Style.medium
+                    setTextColor(if (primary) Style.ACCENT else Style.TEXT)
+                })
+                textCol.addView(TextView(this).apply {
+                    text = desc
+                    textSize = 12f
+                    setTextColor(Style.TEXT_2)
+                    setPadding(0, dp(2f), 0, 0)
+                })
+                card.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                card.addView(TextView(this).apply {
+                    text = "›"
+                    textSize = 19f
+                    setTextColor(if (primary) Style.ACCENT else Style.TEXT_3)
+                    setPadding(dp(8f), 0, 0, 0)
+                })
+                return card
+            }
+
+            val items = listOfNotNull(
+                sourceCard(Icon.Kind.GRID, "手机相册", "浏览本地相册与全部照片，支持多选", primary = true) { pickAllAlbums() },
+                sourceCard(Icon.Kind.LIGHTBOX, "系统选图", "使用系统照片选择器快速选取") { pickPictures() },
+                sourceCard(Icon.Kind.OPEN, "RAW 文件", "从文件导入 DNG / NEF / CR3 / ARW 原始底片") { pickRawFiles() },
+                if (queued) sourceCard(Icon.Kind.SHARE, "导出队列", "查看正在冲洗与待保存的照片") {
+                    org.photoall.film.ui.PageMotion.start(this, Intent(this, ExportQueueActivity::class.java))
+                } else null,
+            )
+            items.forEachIndexed { idx, v ->
+                content.addView(v, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = if (idx == items.lastIndex) dp(12f) else dp(8f)
+                })
+            }
+            content.addView(TextView(this).apply {
+                text = if (firstTime) "返回" else "取消"
+                textSize = 14.5f
+                typeface = Style.medium
+                gravity = Gravity.CENTER
+                setTextColor(Style.TEXT_2)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(16f).toFloat()
+                    setColor(if (darkGlass) 0x10ffffff else if (Style.palette.light) 0xfff0f1f5.toInt() else Style.SURFACE_2)
+                }
+                Style.pressable(this)
+                setOnClickListener {
+                    haptics.play(Haptics.Event.SEGMENT)
+                    close()
+                }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46f)))
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -167,6 +298,8 @@ class ImportActivity : ComponentActivity() {
         lutStrength = store[Settings.LUT_STRENGTH].takeIf { it > 0f } ?: 1f
         meter = tunePrefs.getBoolean("meter", true)
         framed = tunePrefs.getBoolean("frame", false)
+        spec = ExportSpec.last(this)
+        ExportQueue.load(this)
         // white balance belongs to one picture: each import starts neutral (it was kept, and a
         // cold setting from an earlier photo turned the next ones cold without a word)
         temp = 0f
@@ -176,11 +309,13 @@ class ImportActivity : ComponentActivity() {
         // an HDR window while the preview has a gain map (Edr.fitWindow): its highlights shown,
         // and the original (no gain map) not dimmed when held up for comparison
         for (setting in Settings.all) if (engineParam(setting)) initial[setting.key] = store[setting.key]
+        // the parameters the last import was developed with, straight on again (相机 goes back)
+        lastParams()?.let { use(it) }
         onBackPressedDispatcher.addCallback(this, closeParams)
         build()
         @Suppress("DEPRECATION")
         val saved = savedInstanceState?.getParcelableArrayList<Uri>(URIS)
-        if (!saved.isNullOrEmpty()) choose(saved) else pickPictures()
+        if (!saved.isNullOrEmpty()) choose(saved) else offerSources(firstTime = true)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -189,8 +324,11 @@ class ImportActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        worker.later { engine?.close(); engine = null }
+        main.removeCallbacksAndMessages(null)
+        val dev = developer
+        worker.later { dev.close() }
         worker.shutdown()
+        thumbWorker.shutdownNow()
         super.onDestroy()
     }
 
@@ -198,42 +336,42 @@ class ImportActivity : ComponentActivity() {
         pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     }.onFailure { busy.text = "打不开相册选择器"; busy.visibility = View.VISIBLE }
 
-    private fun engine(): FilmEngine = engine ?: FilmEngine.create(assets).also { engine = it }
-
     // ---- the screen ------------------------------------------------------------------------
 
     private fun build() {
-        val back = ImageView(this).apply {
-            contentDescription = "返回"
-            setImageDrawable(Icon(Icon.Kind.BACK, LIGHT))
-            setPadding(dp(13), dp(13), dp(13), dp(13))
-            setOnClickListener { finish() }
-        }
-        val title = TextView(this).apply {
-            text = "导入冲洗"
-            textSize = 17f
-            typeface = Style.medium
+        val ground = ground()
+        val back = iconKey(Icon.Kind.BACK, "返回") { finish() }
+        // the recipe is the title: what the picture is being made with
+        recipeLine = TextView(this).apply {
+            textSize = 13f
             setTextColor(LIGHT)
+            typeface = Style.medium
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
         }
+        val more = iconKey(Icon.Kind.TUNE, "更多设置") { if (!developing) showMore() }
         val again = TextView(this).apply {
             text = "换照片"
             textSize = 14f
             setTextColor(LIGHT)
             gravity = Gravity.CENTER
-            setPadding(dp(14), 0, dp(14), 0)
-            setOnClickListener { if (!developing) pickPictures() }
-        }
-        // the histogram / waveform sits small in the title bar, off the picture
-        scope = ScopeView(this, compact = true).apply {
-            mode = ScopeView.Mode.entries.getOrElse(tunePrefs.getInt("scope", 0)) { ScopeView.Mode.HISTOGRAM }
-            onModeChanged = { m -> haptics.play(Haptics.Event.SEGMENT); tunePrefs.edit().putInt("scope", m.ordinal).apply() }
+            setPadding(dp(Space.M), 0, dp(Space.M), 0)
+            Style.pressable(this)
+            setOnClickListener { if (!developing) offerSources(firstTime = false) }
         }
         val top = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, dp(Space.XS), 0)
             addView(back, LinearLayout.LayoutParams(dp(48), dp(48)))
-            addView(title, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(scope, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(4) })
+            addView(recipeLine, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(more, LinearLayout.LayoutParams(dp(48), dp(48)))
             addView(again, LinearLayout.LayoutParams(-2, dp(48)))
+        }
+        // the histogram / waveform is for judging an adjustment: on the picture's corner, only in 调整
+        scope = ScopeView(this, compact = true).apply {
+            mode = ScopeView.Mode.entries.getOrElse(tunePrefs.getInt("scope", 0)) { ScopeView.Mode.HISTOGRAM }
+            onModeChanged = { m -> haptics.play(Haptics.Event.SEGMENT); tunePrefs.edit().putInt("scope", m.ordinal).apply() }
+            visibility = View.GONE
         }
         preview = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -256,164 +394,88 @@ class ImportActivity : ComponentActivity() {
             background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(0x99000000.toInt()) }
             visibility = View.GONE
         }
+        val stage = FrameLayout(this).apply {
+            addView(preview, FrameLayout.LayoutParams(-1, -1))
+            addView(scope, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { topMargin = dp(Space.S); marginStart = dp(Space.S) })
+            addView(busy, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(Space.S) })
+        }
+        thumbs = LinearLayout(this).apply { setPadding(dp(Space.GUTTER), 0, dp(Space.GUTTER), 0) }
+        thumbScroll = HorizontalScrollView(this).apply {
+            isHorizontalFadingEdgeEnabled = true; setFadingEdgeLength(dp(28))
+            isHorizontalScrollBarEnabled = false
+            addView(thumbs)
+            visibility = View.GONE
+        }
+
+        // one slot, two sets of controls: the look strip with its families, or 调整
         picker = LookPicker(this).apply {
             onHover = { i -> haptics.play(Haptics.Event.TICK); applyPick(i, settled = false); markGroup(i) }
             onSettle = { i -> applyPick(i, settled = true) }
         }
         groupTabs = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), 0, dp(12), 0)
+            setPadding(dp(Space.S), 0, dp(Space.S), 0)
         }
-        groupScroll = HorizontalScrollView(this).apply { isHorizontalFadingEdgeEnabled = true; setFadingEdgeLength((28 * resources.displayMetrics.density).toInt());
+        groupScroll = HorizontalScrollView(this).apply {
+            isHorizontalFadingEdgeEnabled = true; setFadingEdgeLength(dp(28))
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
+            isFillViewport = true
             addView(groupTabs, FrameLayout.LayoutParams(-2, -1))
         }
-        val strip = LinearLayout(this).apply {
-            pickerStrip = this
+        pickerStrip = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0x00000000, 0x8c000000.toInt(), 0xcc000000.toInt()))
-            setPadding(0, dp(18), 0, dp(6))
-            addView(LookPicker.Marker(this@ImportActivity), LinearLayout.LayoutParams(-1, dp(4)))
-            addView(picker, LinearLayout.LayoutParams(-1, dp(88)).apply { topMargin = dp(2) })
-            addView(groupScroll, LinearLayout.LayoutParams(-1, dp(36)).apply { topMargin = dp(2) })
+            setBackgroundColor(DARK)
+            addView(LookPicker.Marker(this@ImportActivity), LinearLayout.LayoutParams(-1, dp(Space.XS)))
+            addView(picker, LinearLayout.LayoutParams(-1, dp(88)).apply { topMargin = dp(Space.XXS) })
+            addView(groupScroll, LinearLayout.LayoutParams(-1, dp(Space.XXXL)))
         }
-        val stage = FrameLayout(this).apply {
-            addView(preview, FrameLayout.LayoutParams(-1, -1).apply { bottomMargin = dp(STRIP) })
-            addView(busy, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(10) })
-            addView(strip, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        buildAdjust()
+        slot = FrameLayout(this).apply {
+            addView(pickerStrip, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL))
+            addView(adjustPane, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL))
         }
-        thumbs = LinearLayout(this).apply { setPadding(dp(12), 0, dp(12), 0) }
-        thumbScroll = HorizontalScrollView(this).apply { isHorizontalFadingEdgeEnabled = true; setFadingEdgeLength((28 * resources.displayMetrics.density).toInt());
-            isHorizontalScrollBarEnabled = false
-            addView(thumbs)
-            visibility = View.GONE
+        pages = Segmented(this, listOf("胶卷", "相纸", "LUT", "调整")).apply {
+            onPick = { p -> if (p != page) { page = p; haptics.play(Haptics.Event.SEGMENT); showPage(animate = true) } }
         }
 
-        // the light panel: film / paper / LUT, exposure, the LUT's strength, develop
-        pages = Segmented(this, listOf("胶卷", "相纸", "LUT")).apply {
-            onPick = { p -> if (p != page) { page = p; haptics.play(Haptics.Event.SEGMENT); fillPicker(animate = true); syncPanel() } }
-        }
-        recipeLine = TextView(this).apply {
-            textSize = 12f
-            setTextColor(Style.TEXT_2)
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }
-        evValue = TextView(this).apply { textSize = 13f; setTextColor(Style.TEXT); gravity = Gravity.END; maxLines = 1; Style.numeric(this) }
-        evDial = RulerDial(this).apply {
-            range = -9..9
-            onStep = { s ->
-                val next = (evThirds + s).coerceIn(-9, 9)
-                if (next != evThirds) { evThirds = next; thirds = next; haptics.play(Haptics.Event.TICK); syncPanel(); schedulePreview() }
-            }
-            onReset = { evThirds = 0; thirds = 0; syncPanel(); schedulePreview() }
-        }
-        strengthValue = TextView(this).apply { textSize = 13f; setTextColor(Style.TEXT); gravity = Gravity.END; maxLines = 1; Style.numeric(this) }
-        strength = SeekBar(this).apply {
-            max = 100
-            progressTintList = android.content.res.ColorStateList.valueOf(Style.ACCENT)
-            thumbTintList = android.content.res.ColorStateList.valueOf(Style.ACCENT)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
-                    if (!fromUser) return
-                    lutStrength = value / 100f
-                    syncPanel()
-                }
-                override fun onStartTrackingTouch(bar: SeekBar) {}
-                override fun onStopTrackingTouch(bar: SeekBar) = schedulePreview()
-            })
-        }
-        strengthRow = LinearLayout(this).apply {
+        // the file it leaves as beside the one button that makes it
+        formatName = TextView(this).apply { textSize = 15f; typeface = Style.medium; setTextColor(Style.TEXT); maxLines = 1 }
+        formatSpace = TextView(this).apply { textSize = 11.5f; setTextColor(Style.TEXT_2); maxLines = 1 }
+        val format = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(label("LUT 强度"), LinearLayout.LayoutParams(dp(SIDE), -2))
-            addView(strength, LinearLayout.LayoutParams(0, dp(36), 1f))
-            addView(strengthValue, LinearLayout.LayoutParams(dp(SIDE), -2))
+            setPadding(dp(Space.XS), 0, dp(Space.L), 0)
+            addView(formatName)
+            addView(formatSpace)
+            Style.pressable(this)
+            setOnClickListener {
+                if (developing) return@setOnClickListener
+                haptics.play(Haptics.Event.SEGMENT)
+                ExportSheet.show(this@ImportActivity, spec, currentMegapixels) { next ->
+                    spec = next; next.keep(this@ImportActivity); syncPanel()
+                }
+            }
         }
-        buildTune()
-        // one press develops with the recipe as it stands; the other opens every engine parameter
         developButton = TextView(this).apply {
-            textSize = 15f
+            textSize = 16f
             typeface = Style.medium
             gravity = Gravity.CENTER
             maxLines = 1
-            setTextColor(Color.WHITE)
+            setTextColor(Style.ON_ACCENT)
             background = GradientDrawable().apply { cornerRadius = dp(26).toFloat(); setColor(Style.ACCENT) }
             Style.pressable(this)
             setOnClickListener { developAll() }
         }
-        adjustButton = TextView(this).apply {
-            text = "调整全部参数"
-            textSize = 15f
-            typeface = Style.medium
-            gravity = Gravity.CENTER
-            maxLines = 1
-            setTextColor(Style.TEXT)
-            background = GradientDrawable().apply {
-                cornerRadius = dp(26).toFloat(); setColor(Style.SURFACE); setStroke(dp(1), Style.TEXT_3)
-            }
-            Style.pressable(this)
-            setOnClickListener { if (!developing) showParams() }
-        }
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Style.BG)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            addView(pages, LinearLayout.LayoutParams(-1, dp(40)))
+            setBackgroundColor(ground)
+            addView(pages, LinearLayout.LayoutParams(-1, dp(Space.X4)))
             addView(LinearLayout(this@ImportActivity).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                addView(recipeLine, LinearLayout.LayoutParams(0, -2, 1f))
-                addView(tuneToggle, LinearLayout.LayoutParams(-2, dp(30)).apply { marginStart = dp(8) })
-            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-            // one row: 胶片色彩 on the left, 测光 and 边框 on the right; the chips a little narrower so
-            // all of it fits a 360 dp screen
-            addView(LinearLayout(this@ImportActivity).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                addView(label("胶片色彩").apply { maxLines = 1 }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-                colourChips = listOf("校色" to 1f, "原色" to 0f).map { (name, value) ->
-                    chip(name) {
-                        if (values[Settings.BALANCE] != value) { haptics.play(Haptics.Event.SEGMENT); values[Settings.BALANCE] = value }
-                    }.also {
-                        it.setPadding(dp(10), 0, dp(10), 0)
-                        addView(it, LinearLayout.LayoutParams(-2, dp(28)).apply { marginEnd = dp(5) })
-                    }
-                }
-                addView(View(this@ImportActivity), LinearLayout.LayoutParams(0, 1, 1f))
-                meterChip = chip("测光") {
-                    meter = !meter
-                    tunePrefs.edit().putBoolean("meter", meter).apply()
-                    haptics.play(Haptics.Event.SEGMENT)
-                    syncPanel(); schedulePreview()
-                }
-                meterChip.setPadding(dp(10), 0, dp(10), 0)
-                meterChip.maxLines = 1
-                addView(meterChip, LinearLayout.LayoutParams(-2, dp(28)))
-                // 边框: on, the border page follows the develop; off, straight back
-                frameChip = chip("边框") {
-                    framed = !framed
-                    tunePrefs.edit().putBoolean("frame", framed).apply()
-                    haptics.play(Haptics.Event.SEGMENT)
-                    syncPanel()
-                }
-                frameChip.setPadding(dp(10), 0, dp(10), 0)
-                frameChip.maxLines = 1
-                addView(frameChip, LinearLayout.LayoutParams(-2, dp(28)).apply { marginStart = dp(5) })
-            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-            addView(tuneBox, LinearLayout.LayoutParams(-1, -2))
-            addView(LinearLayout(this@ImportActivity).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                // label and value equally wide: the ruler, and its 0, sit in the middle of the
-                // screen, over the gap between the two buttons
-                addView(label("曝光"), LinearLayout.LayoutParams(dp(SIDE), -2))
-                addView(evDial, LinearLayout.LayoutParams(0, dp(44), 1f))
-                addView(evValue, LinearLayout.LayoutParams(dp(SIDE), -2))
-            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-            addView(strengthRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-            addView(LinearLayout(this@ImportActivity).apply {
+                addView(format, LinearLayout.LayoutParams(-2, -1))
                 addView(developButton, LinearLayout.LayoutParams(0, -1, 1f))
-                addView(adjustButton, LinearLayout.LayoutParams(0, -1, 1f).apply { marginStart = dp(10) })
-            }, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(12) })
+            }, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(Space.L) })
         }
         mainPanel = panel
         root = LinearLayout(this)
@@ -422,12 +484,13 @@ class ImportActivity : ComponentActivity() {
             setBackgroundColor(DARK)
             addView(top, LinearLayout.LayoutParams(-1, dp(52)))
             addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
-            addView(thumbScroll, LinearLayout.LayoutParams(-1, dp(64)).apply { topMargin = dp(6); bottomMargin = dp(6) })
+            addView(thumbScroll, LinearLayout.LayoutParams(-1, dp(Space.X5)).apply { topMargin = dp(Space.M) })
+            addView(slot, LinearLayout.LayoutParams(-1, dp(SLOT)).apply { topMargin = dp(Space.M) })
             addView(panel, LinearLayout.LayoutParams(-1, -2))
             setOnApplyWindowInsetsListener { view, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 view.setPadding(bars.left, bars.top, bars.right, 0)
-                panel.setPadding(dp(16), dp(12), dp(16), dp(12) + bars.bottom)
+                panel.setPadding(dp(Space.GUTTER), dp(Space.S), dp(Space.GUTTER), dp(Space.M) + bars.bottom)
                 bottomInset = bars.bottom
                 paramsPanel?.setPadding(0, 0, 0, bars.bottom)
                 insets
@@ -436,88 +499,155 @@ class ImportActivity : ComponentActivity() {
         window.statusBarColor = DARK
         window.decorView.post { window.insetsController?.setSystemBarsAppearance(0, android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS) }
         pages.select(page, animate = false)
-        fillPicker(animate = false)
+        showPage(animate = false)
+
+        // Darkroom developing tray & film-strip slide choreography (GPU-only, one-shot).
+        if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            val ease = android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f)
+            top.alpha = 0f; top.translationY = -dp(12).toFloat()
+            top.animate().alpha(1f).translationY(0f).setDuration(230L).setInterpolator(ease).withLayer().start()
+
+            stage.alpha = 0f; stage.scaleX = 0.945f; stage.scaleY = 0.945f
+            stage.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(25L).setDuration(300L).setInterpolator(ease).withLayer().start()
+
+            thumbScroll.alpha = 0f; thumbScroll.translationX = dp(24).toFloat()
+            thumbScroll.animate().alpha(1f).translationX(0f).setStartDelay(65L).setDuration(270L).setInterpolator(ease).withLayer().start()
+
+            slot.alpha = 0f; slot.translationY = dp(16).toFloat()
+            slot.animate().alpha(1f).translationY(0f).setStartDelay(95L).setDuration(270L).setInterpolator(ease).withLayer().start()
+
+            panel.alpha = 0f; panel.translationY = dp(22).toFloat()
+            panel.animate().alpha(1f).translationY(0f).setStartDelay(130L).setDuration(290L).setInterpolator(ease).withLayer().start()
+        }
+    }
+
+    /** The controls' ground: the page's own dark in 经典, the theme's elsewhere. */
+    private fun ground() = if (Style.glass && !Style.palette.light) DARK else Style.BG
+
+    private fun iconKey(kind: Icon.Kind, name: String, onClick: () -> Unit) = ImageView(this).apply {
+        contentDescription = name
+        setImageDrawable(Icon(kind, LIGHT))
+        setPadding(dp(13), dp(13), dp(13), dp(13))
+        Style.pressable(this)
+        setOnClickListener { haptics.play(Haptics.Event.SEGMENT); onClick() }
+    }
+
+    /** The controls of the tab chosen, in the slot. */
+    private fun showPage(animate: Boolean) {
+        val adjusting = page == ADJUST
+        if (!adjusting) fillPicker(animate && pickerStrip.visibility == View.VISIBLE)
+        val (come, go) = if (adjusting) adjustPane to pickerStrip else pickerStrip to adjustPane
+        for (v in listOf(come, go)) v.animate().cancel()
+        go.visibility = View.GONE
+        val fresh = come.visibility != View.VISIBLE
+        come.visibility = View.VISIBLE
+        come.alpha = 1f
+        if (animate && fresh) { come.alpha = 0f; come.animate().alpha(1f).setDuration(200).setInterpolator(LookPicker.EASE).start() }
+        scope.visibility = if (adjusting) View.VISIBLE else View.GONE
         syncPanel()
     }
 
-    /** A small rounded choice under the recipe line. */
-    private fun chip(text: String, onClick: () -> Unit) = TextView(this).apply {
-        this.text = text
-        textSize = 12f
-        typeface = Style.medium
-        gravity = Gravity.CENTER
-        setPadding(dp(12), 0, dp(12), 0)
-        Style.pressable(this)
-        setOnClickListener { onClick() }
+    // ---- 调整: one value at a time on one ruler ------------------------------------------------
+
+    /** A value set on the ruler: counted in steps of it. */
+    private class Adjust(val name: String, val range: IntRange, val default: Int, val get: () -> Int, val set: (Int) -> Unit,
+                         val show: (Int) -> String, val mark: (Int) -> String?, val here: () -> Boolean = { true })
+
+    private val adjusts by lazy {
+        fun signed(v: Int) = if (v == 0) "0" else "%+d".format(v)
+        listOfNotNull(
+            Adjust("曝光", -9..9, 0, { evThirds }, { evThirds = it }, { if (it == 0) "0" else "%+.1f".format(Locale.US, it / 3f) },
+                { if (it % 3 == 0) signed(it / 3) else null }),
+            Adjust("LUT 强度", 0..20, 20, { (lutStrength * 20).roundToInt() }, { lutStrength = it / 20f }, { "${it * 5}" },
+                { if (it % 5 == 0) "${it * 5}" else null }, { lut != 0 }),
+            Adjust("色温", -20..20, 0, { (temp * 20).roundToInt() }, { temp = it / 20f }, { signed(it * 5) },
+                { if (it == -20) "冷" else if (it == 20) "暖" else if (it % 5 == 0) signed(it * 5) else null }),
+            Adjust("色调", -20..20, 0, { (tint * 20).roundToInt() }, { tint = it / 20f }, { signed(it * 5) },
+                { if (it == -20) "品" else if (it == 20) "绿" else if (it % 5 == 0) signed(it * 5) else null }),
+            Adjust("场景还原", 0..20, 20, { (restore * 20).roundToInt() }, { restore = it / 20f; saveTune() }, { "${it * 5}" },
+                { if (it % 5 == 0) "${it * 5}" else null }, { filmOn }),
+            if (!Edr.supported) null else Adjust("EDR 高光", 0..25, 15, { (edr * 10).roundToInt() }, { edr = it / 10f; saveTune() },
+                { if (it == 0) "关" else "%.1f".format(Locale.US, it / 10f) }, { if (it == 0) "关" else if (it % 5 == 0) "%.1f".format(Locale.US, it / 10f) else null }),
+        )
     }
 
-    private fun styleChip(v: TextView, on: Boolean) {
-        v.setTextColor(if (on) Style.ON_ACCENT else Style.TEXT_2)
-        v.background = GradientDrawable().apply {
-            cornerRadius = dp(14).toFloat()
-            if (on) setColor(Style.ACCENT) else { setColor(Style.SURFACE); setStroke(dp(1), Style.TEXT_3) }
+    /** A round key of 调整: the value inside, how far it is from its default as an arc round it, its name under it. */
+    private inner class AdjustKey(val adjust: Adjust?) : View(this) {
+        private val d = resources.displayMetrics.density
+        private val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { textAlign = android.graphics.Paint.Align.CENTER }
+        private val icon = if (adjust == null) Icon(Icon.Kind.TUNE, Style.TEXT) else null
+        init { Style.pressable(this) }
+        override fun onDraw(c: android.graphics.Canvas) {
+            val on = adjust != null && adjusts.indexOf(adjust) == inHand
+            val cx = width / 2f; val r = 21 * d; val cy = r + 2 * d
+            p.style = android.graphics.Paint.Style.STROKE; p.strokeWidth = 2 * d
+            p.color = Style.TEXT_3; p.alpha = 90
+            c.drawCircle(cx, cy, r, p)
+            if (adjust != null) {
+                val v = adjust.get()
+                if (v != adjust.default) {
+                    val span = if (v > adjust.default) adjust.range.last - adjust.default else adjust.default - adjust.range.first
+                    p.color = Style.ACCENT; p.strokeCap = android.graphics.Paint.Cap.ROUND
+                    c.drawArc(cx - r, cy - r, cx + r, cy + r, -90f, 360f * (v - adjust.default) / maxOf(1, span), false, p)
+                }
+                p.style = android.graphics.Paint.Style.FILL
+                p.color = if (on) Style.ACCENT else Style.TEXT
+                p.textSize = 14 * d; p.typeface = Style.medium
+                c.drawText(adjust.show(v), cx, cy + 5 * d, p)
+            } else icon?.let { it.setBounds((cx - 10 * d).toInt(), (cy - 10 * d).toInt(), (cx + 10 * d).toInt(), (cy + 10 * d).toInt()); it.draw(c) }
+            p.style = android.graphics.Paint.Style.FILL
+            p.color = if (on) Style.ACCENT else Style.TEXT_2
+            p.textSize = 11.5f * d; p.typeface = if (on) Style.medium else Style.regular
+            c.drawText(adjust?.name ?: "全部参数", cx, height - 3 * d, p)
         }
     }
 
-    /** 微调: four sliders under the recipe line, folded away until asked for. */
-    private fun buildTune() {
-        tuneToggle = TextView(this).apply {
-            textSize = 12f
-            typeface = Style.medium
-            gravity = Gravity.CENTER
-            setPadding(dp(12), 0, dp(12), 0)
-            setTextColor(Style.TEXT)
-            background = GradientDrawable().apply { cornerRadius = dp(15).toFloat(); setColor(Style.SURFACE); setStroke(dp(1), Style.TEXT_3) }
-            Style.pressable(this)
-            setOnClickListener {
-                haptics.play(Haptics.Event.SEGMENT)
-                tuneBox.visibility = if (tuneBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-                syncTune()
+    private fun buildAdjust() {
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(Space.S), 0, dp(Space.S), 0) }
+        adjustKeys = (adjusts + null).mapIndexed { i, a ->
+            AdjustKey(a).also { k ->
+                k.setOnClickListener {
+                    if (a == null) { if (!developing) showParams(); return@setOnClickListener }
+                    if (i != inHand) { haptics.play(Haptics.Event.SEGMENT); inHand = i; syncAdjust() }
+                }
+                row.addView(k, LinearLayout.LayoutParams(dp(66), dp(64)))
             }
         }
-        tuneBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(0, dp(4), 0, 0) }
-        tuneBox.addView(tuneRow("色温", -100, 100, { (temp * 100).roundToInt() }, { v -> temp = v / 100f },
-            { v -> if (v == 0) "±0" else (if (v > 0) "暖 " else "冷 ") + kotlin.math.abs(v) }))
-        tuneBox.addView(tuneRow("色调", -100, 100, { (tint * 100).roundToInt() }, { v -> tint = v / 100f },
-            { v -> if (v == 0) "±0" else (if (v > 0) "绿 " else "品 ") + kotlin.math.abs(v) }))
-        tuneBox.addView(tuneRow("场景还原", 0, 100, { (restore * 100).roundToInt() }, { v -> restore = v / 100f },
-            { v -> "$v%" }))
-        if (Edr.supported) tuneBox.addView(tuneRow("EDR 高光", 0, 25, { (edr * 10).roundToInt() }, { v -> edr = v / 10f },
-            { v -> if (v == 0) "关" else "+%.1f 档".format(Locale.US, v / 10f) }))
-        syncTune()
-    }
-
-    /** One slider: label, bar, value; a double tap on the label puts it back to its default. */
-    private fun tuneRow(name: String, min: Int, max: Int, get: () -> Int, set: (Int) -> Unit, show: (Int) -> String): View {
-        val value = TextView(this).apply { textSize = 13f; setTextColor(Style.TEXT); gravity = Gravity.END; maxLines = 1; Style.numeric(this) }
-        val bar = SeekBar(this).apply {
-            this.max = max - min
-            progress = get() - min
-            progressTintList = android.content.res.ColorStateList.valueOf(Style.ACCENT)
-            thumbTintList = android.content.res.ColorStateList.valueOf(Style.ACCENT)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(bar: SeekBar, p: Int, fromUser: Boolean) {
-                    value.text = show(p + min)
-                    if (!fromUser) return
-                    set(p + min)
-                    syncTune()
-                }
-                override fun onStartTrackingTouch(bar: SeekBar) {}
-                override fun onStopTrackingTouch(bar: SeekBar) { saveTune(); syncPanel(); schedulePreview() }
-            })
+        ruler = RulerDial(this).apply {
+            onStep = { step ->
+                val a = adjusts[inHand]
+                val next = (a.get() + step).coerceIn(a.range)
+                if (next != a.get()) { a.set(next); haptics.play(Haptics.Event.TICK); syncPanel(); schedulePreview() }
+            }
+            onReset = { val a = adjusts[inHand]; if (a.get() != a.default) { a.set(a.default); haptics.play(Haptics.Event.SEGMENT); syncPanel(); schedulePreview() } }
         }
-        value.text = show(get())
-        return LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(label(name), LinearLayout.LayoutParams(dp(SIDE), -2))
-            addView(bar, LinearLayout.LayoutParams(0, dp(34), 1f))
-            addView(value, LinearLayout.LayoutParams(dp(SIDE), -2))
+        adjustPane = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(ground())
+            visibility = View.GONE
+            addView(HorizontalScrollView(this@ImportActivity).apply {
+                isHorizontalScrollBarEnabled = false
+                isFillViewport = true
+                overScrollMode = View.OVER_SCROLL_NEVER
+                isHorizontalFadingEdgeEnabled = true; setFadingEdgeLength(dp(28))
+                addView(row, FrameLayout.LayoutParams(-2, -1))
+            }, LinearLayout.LayoutParams(-1, dp(64)))
+            addView(ruler, LinearLayout.LayoutParams(-1, dp(Space.TAP)).apply { topMargin = dp(Space.S); marginStart = dp(Space.GUTTER); marginEnd = dp(Space.GUTTER) })
         }
     }
 
-    private fun syncTune() {
-        val changed = temp != 0f || tint != 0f || restore != 1f || edr != (if (Edr.supported) 1.5f else 0f)
-        tuneToggle.text = (if (tuneBox.visibility == View.VISIBLE) "收起" else "微调") + (if (changed) " ·" else "")
+    private fun syncAdjust() {
+        if (!adjusts[inHand].here()) inHand = 0
+        val a = adjusts[inHand]
+        ruler.range = a.range
+        ruler.labelOf = a.mark
+        ruler.thirds = a.get()
+        ruler.contentDescription = "${a.name} ${a.show(a.get())}，双击还原"
+        for (k in adjustKeys) {
+            k.visibility = if (k.adjust?.here() != false) View.VISIBLE else View.GONE
+            k.contentDescription = k.adjust?.let { "${it.name} ${it.show(it.get())}" } ?: "全部参数"
+            k.invalidate()
+        }
     }
 
     private fun saveTune() = tunePrefs.edit().remove("temp").remove("tint")
@@ -525,15 +655,160 @@ class ImportActivity : ComponentActivity() {
 
     private val showOriginal = Runnable { source?.let { preview.setImageBitmap(it); Edr.fitWindow(window, it) } }
 
-    private fun label(text: String) = TextView(this).apply {
-        this.text = text
-        maxLines = 1
-        textSize = 13f
-        setTextColor(Style.TEXT_2)
+    // ---- ⋯: what is set once and left ----------------------------------------------------------
+
+    private fun showMore() = SettingsSheets.showCustomSheet(this, "更多设置") { content, close ->
+        fun row(title: String, about: String?, end: View?, onClick: (() -> Unit)?) = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(56)
+            setPadding(dp(Space.XS), dp(Space.S), dp(Space.XS), dp(Space.S))
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(TextView(context).apply { text = title; textSize = 15f; setTextColor(Style.TEXT) })
+                about?.let { addView(TextView(context).apply { text = it; textSize = 12.5f; setTextColor(Style.TEXT_2) }) }
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(Space.M) })
+            end?.let { addView(it) }
+            onClick?.let { run -> Style.pressable(this); setOnClickListener { haptics.play(Haptics.Event.SEGMENT); run() } }
+            content.addView(this, LinearLayout.LayoutParams(-1, -2))
+        }
+        fun value(text: String) = TextView(this).apply { this.text = "$text ›"; textSize = 14f; setTextColor(Style.TEXT_2); maxLines = 1 }
+        fun toggle(title: String, about: String, on: Boolean, set: (Boolean) -> Unit) {
+            val sw = android.widget.Switch(this).apply { isChecked = on; isClickable = false; contentDescription = title; Style.switch(this) }
+            row(title, about, sw) { sw.isChecked = !sw.isChecked; set(sw.isChecked); syncPanel() }
+        }
+        val balance = values[Settings.BALANCE].roundToInt()
+        val colour = Segmented(this, listOf("校色", "原色")).apply {
+            select(if (balance == 0) 1 else 0, animate = false)
+            onPick = { i -> haptics.play(Haptics.Event.SEGMENT); values[Settings.BALANCE] = if (i == 0) 1f else 0f }
+        }
+        row("胶片色彩", "校色把灰还成中性，原色保留胶卷的偏色", null, null)
+            .addView(colour, LinearLayout.LayoutParams(dp(132), dp(Space.X4)))
+        toggle("自动测光", "按画面自动定曝光；关掉保留原图亮度", meter) {
+            meter = it; tunePrefs.edit().putBoolean("meter", it).apply(); schedulePreview()
+        }
+        toggle("冲好后加边框", "留在这里等冲完，再进边框页", framed) { framed = it; tunePrefs.edit().putBoolean("frame", it).apply() }
+        row("引擎参数", null, value(sourceName())) { close(); main.postDelayed({ pickSource() }, 180) }
+        if (ExportQueue.snapshot().isNotEmpty()) row("导出队列", null, value(ExportQueue.left().let { if (it > 0) "还剩 $it 张" else "已完成" })) {
+            close(); org.photoall.film.ui.PageMotion.start(this, Intent(this, ExportQueueActivity::class.java))
+        }
+    }
+
+    private fun sourceName(): String = sources().firstOrNull { holds(it.second) }?.first ?: "已改动"
+
+    /** 引擎参数: the camera's, the last import's, a preset; or these kept as one. */
+    private fun pickSource() {
+        val list = sources()
+        SettingsSheets.showChoiceSheet(this, "引擎参数", list.map { it.first } + "把现在的存为预设…", list.indexOfFirst { holds(it.second) },
+            subtitle = "换一套参数起步，或在「调整 › 全部参数」里细调") { i ->
+            if (i == list.size) { savePreset(); return@showChoiceSheet }
+            haptics.play(Haptics.Event.SEGMENT)
+            use(list[i].second)
+            paramsPanel?.refresh()
+            syncPanel(); schedulePreview(60L)
+        }
+    }
+
+    // ---- 参数: the camera's, the last import's, the 调参台's presets ---------------------------
+
+    /** The engine parameters as one map: every one this screen develops with. */
+    private fun engineValues(): Map<String, Float> = Settings.all.filter(::engineParam).associate { it.key to values[it.key] }
+
+    /** What the last import here was developed with (null: none yet). */
+    private fun lastParams(): Map<String, Float>? = tunePrefs.getString(LAST_PARAMS, null)?.let { raw ->
+        runCatching {
+            val o = org.json.JSONObject(raw)
+            o.keys().asSequence().filter { k -> Settings.byKey[k]?.let(::engineParam) == true }.associateWith { k -> o.getDouble(k).toFloat() }
+        }.getOrNull()
+    }
+
+    /** A preset's look: its film, paper and LUT (what the picker above shows). */
+    private val lookKeys = setOf(Settings.FILM_ON, "film", Settings.PRINT_ON, "paper", Settings.LUT_ON, Settings.LUT, Settings.LUT_STRENGTH)
+
+    private fun lookNow(k: String): Float = when (k) {
+        Settings.FILM_ON -> if (filmOn) 1f else 0f
+        "film" -> film.toFloat()
+        Settings.PRINT_ON -> if (printOn) 1f else 0f
+        "paper" -> paper.toFloat()
+        Settings.LUT_ON -> if (lut != 0) 1f else 0f
+        Settings.LUT -> lut.toFloat()
+        else -> lutStrength
+    }
+
+    /**
+     * [target] (keys not in it: the camera's) as this picture's parameters; a preset's look
+     * (film, paper, LUT) put on the picker too.
+     */
+    private fun use(target: Map<String, Float>) {
+        local.clear()
+        for ((k, v) in target) if (k !in lookKeys && store[k] != v) local[k] = v
+        if (target.keys.none { it in lookKeys }) return
+        target[Settings.FILM_ON]?.let { filmOn = it >= 0.5f }
+        target["film"]?.let { film = it.toInt().coerceIn(0, FilmEngine.filmStocks.lastIndex) }
+        target[Settings.PRINT_ON]?.let { printOn = it >= 0.5f }
+        target["paper"]?.let { paper = it.toInt().coerceIn(0, FilmEngine.papers.lastIndex) }
+        target[Settings.LUT]?.let { lut = it.toInt().coerceIn(0, LutLibrary.count - 1) }
+        if (target[Settings.LUT_ON]?.let { it < 0.5f } == true) lut = 0
+        target[Settings.LUT_STRENGTH]?.takeIf { it > 0f }?.let { lutStrength = it }
+        slideScanned()
+        if (::picker.isInitialized && page != ADJUST) fillPicker(false)
+    }
+
+    /** Whether the parameters now are [target]'s (its look as well, when it holds one). */
+    private fun holds(target: Map<String, Float>) = Settings.all.filter(::engineParam).all { st -> values[st.key] == (target[st.key] ?: store[st.key]) } &&
+        target.all { (k, v) -> k !in lookKeys || (k == Settings.LUT && target[Settings.LUT_ON]?.let { it < 0.5f } == true) ||
+            (k == Settings.LUT_STRENGTH && lut == 0) || lookNow(k) == (if (k == Settings.LUT_ON || k == Settings.FILM_ON || k == Settings.PRINT_ON) (if (v >= 0.5f) 1f else 0f) else v) }
+
+    private fun sources(): List<Pair<String, Map<String, Float>>> {
+        val list = ArrayList<Pair<String, Map<String, Float>>>()
+        list += "跟随相机" to emptyMap()
+        lastParams()?.let { list += "上次冲洗用的" to it }
+        // every preset that holds a look or engine parameters (the camera's 预设 and 调参台's)
+        for (preset in org.photoall.film.settings.Presets.list(this)) {
+            val target = preset.values.filterKeys { k -> k in lookKeys || Settings.byKey[k]?.let(::engineParam) == true }
+            if (target.isNotEmpty()) list += preset.name to target
+        }
+        return list
+    }
+
+    /** These parameters kept as a 调参台 engine preset: offered here, on the 调参台 and in 拍摄设置. */
+    private fun savePreset() {
+        val count = org.photoall.film.settings.Presets.engine(this).size
+        val field = android.widget.EditText(this).apply {
+            setText("冲洗 ${count + 1}"); selectAll()
+            setSingleLine(); textSize = 16f
+            setTextColor(Style.TEXT); setHintTextColor(Style.TEXT_3)
+            hint = "给这套参数起个名字"
+        }
+        val box = FrameLayout(this).apply {
+            setPadding(dp(22), dp(8), dp(22), 0)
+            addView(field, FrameLayout.LayoutParams(-1, -2))
+        }
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("存为引擎预设")
+            .setMessage("存下现在的全部引擎参数（含降噪），不含胶卷与相纸。导入冲洗、调参台和拍摄设置里都能一键套用。")
+            .setView(box)
+            .setPositiveButton("保存") { _, _ ->
+                val name = field.text.toString().trim().ifEmpty { "冲洗 ${count + 1}" }.take(16)
+                org.photoall.film.settings.Presets.add(this, name, values, org.photoall.film.settings.Presets.ENGINE_PARTS, remember = false)
+                android.widget.Toast.makeText(this, "已存为预设「$name」", android.widget.Toast.LENGTH_SHORT).show()
+                syncPanel()
+            }
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnShowListener {
+            field.requestFocus()
+            dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        }
+        dialog.show()
     }
 
     /** The pictures chosen: thumbnails to switch between, the first one previewed. */
-    private fun choose(chosen: List<Uri>) {
+    private fun choose(picked: List<Uri>) {
+        // a TIFF (one of this app's own exports, usually) is in the picker, but Android reads none
+        val chosen = picked.filter { contentResolver.getType(it) != "image/tiff" }
+        if (chosen.size < picked.size) android.widget.Toast.makeText(this,
+            "手机读不了 TIFF，跳过了 ${picked.size - chosen.size} 张；可以选同名的 JPEG", android.widget.Toast.LENGTH_LONG).show()
+        if (chosen.isEmpty()) { if (uris.isEmpty()) offerSources(firstTime = true); return }
         uris = chosen
         current = 0
         thumbs.removeAllViews()
@@ -549,9 +824,9 @@ class ImportActivity : ComponentActivity() {
                 }
                 setOnClickListener { if (i != current) { current = i; markThumb(); loadCurrent() } }
             }
-            thumbs.addView(thumb, LinearLayout.LayoutParams(dp(56), dp(56)).apply { marginEnd = dp(8) })
-            if (uris.size > 1) worker.later {
-                val small = decode(uri, 160)
+            thumbs.addView(thumb, LinearLayout.LayoutParams(dp(Space.X5), dp(Space.X5)).apply { marginEnd = dp(Space.S) })
+            if (uris.size > 1) thumbWorker.later {
+                val small = developer.thumbnail(uri, 160)
                 runOnUiThread { thumb.setImageBitmap(small) }
             }
         }
@@ -576,12 +851,17 @@ class ImportActivity : ComponentActivity() {
         busy.text = "读取中…"
         busy.visibility = View.VISIBLE
         worker.later {
-            val small = decode(uri, PREVIEW_EDGE)
-            val dng = readDng(uri)
+            val small = developer.decode(uri, PREVIEW_EDGE)
+            val embedded = developer.lastDecodeEmbedded
+            val dng = RawSource.read(contentResolver, uri)
+            val pixels = developer.megapixels(uri)
             runOnUiThread {
                 if (ticket != request) return@runOnUiThread
                 if (small == null) { busy.text = "读不出这张照片"; return@runOnUiThread }
+                if (embedded) android.widget.Toast.makeText(this,
+                    "系统读不出这个 RAW，预览先用相机内嵌的 JPEG；选了胶卷仍按 RAW 冲洗", android.widget.Toast.LENGTH_LONG).show()
                 source = small
+                currentMegapixels = pixels
                 sourceDng = dng
                 developedPreview = null
                 preview.setImageBitmap(small)
@@ -616,19 +896,20 @@ class ImportActivity : ComponentActivity() {
             .map { it.key to it.value }
         shownGroup = null
         groupTabs.removeAllViews()
+        groupTabs.gravity = if (groups.size <= 5) Gravity.CENTER else Gravity.CENTER_VERTICAL
         groupScroll.scrollTo(0, 0)
         groupScroll.visibility = if (groups.size < 2) View.INVISIBLE else View.VISIBLE
         for ((g, first) in groups) groupTabs.addView(TextView(this).apply {
             text = g
             tag = g
-            textSize = 12f
+            textSize = 13f
             gravity = Gravity.CENTER
             maxLines = 1
             includeFontPadding = false
-            setPadding(dp(11), 0, dp(11), 0)
+            setPadding(dp(Space.M), 0, dp(Space.M), 0)
             styleTab(this, false)
             setOnClickListener { haptics.play(Haptics.Event.SEGMENT); picker.jumpTo(first) }
-        }, LinearLayout.LayoutParams(-2, dp(28)).apply { marginEnd = dp(4) })
+        }, LinearLayout.LayoutParams(-2, dp(Space.XXXL)))
         picker.show(items, selected)
         markGroup(selected)
         if (animate) {
@@ -641,12 +922,8 @@ class ImportActivity : ComponentActivity() {
     }
 
     private fun styleTab(v: TextView, on: Boolean) {
-        v.setTextColor(if (on) 0xff1a1712.toInt() else 0xffd8d4cc.toInt())
+        v.setTextColor(if (on) LIGHT else 0xff9a958c.toInt())
         v.typeface = if (on) Style.medium else android.graphics.Typeface.DEFAULT
-        v.background = GradientDrawable().apply {
-            cornerRadius = dp(14).toFloat()
-            if (on) setColor(LIGHT) else { setColor(0x33000000); setStroke(1, 0x40f2f0ea) }
-        }
     }
 
     private fun markGroup(index: Int) {
@@ -662,6 +939,13 @@ class ImportActivity : ComponentActivity() {
         }
     }
 
+    /** A slide is the positive itself (on paper it comes out a negative): scanned directly, and said so. */
+    private fun slideScanned() {
+        if (!filmOn || !printOn || org.photoall.film.settings.FilmLab.kind(film) != org.photoall.film.settings.FilmLab.Kind.Slide) return
+        printOn = false
+        android.widget.Toast.makeText(this, "反转片本身就是正片，相纸已改为直接扫描", android.widget.Toast.LENGTH_SHORT).show()
+    }
+
     /** Look [index] of the page shown (0: straight out, scan, no LUT). */
     private fun applyPick(index: Int, settled: Boolean) {
         when (page) {
@@ -669,6 +953,7 @@ class ImportActivity : ComponentActivity() {
             1 -> if (index == 0) printOn = false else { printOn = true; paper = index - 1 }
             else -> lut = index
         }
+        slideScanned()
         syncPanel()
         // while the strip still moves, the preview waits for a pause
         schedulePreview(if (settled) 60L else 260L)
@@ -683,202 +968,41 @@ class ImportActivity : ComponentActivity() {
     }
 
     private fun syncPanel() {
-        val stock = FilmEngine.filmStocks[film]
-        val paperName = FilmEngine.papers[paper]
-        recipeLine.text = "配方：" + LookFamilies.recipeText(filmOn, printOn, CanisterView.displayName(stock),
-            LookFamilies.paperName(paperName), lut) +
-            (if (temp != 0f) " · 色温 %+.0f".format(Locale.US, temp * 100) else "") +
-            (if (tint != 0f) " · 色调 %+.0f".format(Locale.US, tint * 100) else "")
-        evValue.text = if (evThirds == 0) "±0" else "%+.1f".format(Locale.US, evThirds / 3f)
-        // 校色: each stock balanced to neutral (as a lab's printer would); 原色: its own colour; 手动 neither
-        val balance = values[Settings.BALANCE].roundToInt()
-        styleChip(colourChips[0], balance == 1)
-        styleChip(colourChips[1], balance == 0)
-        meterChip.text = if (meter) "测光 · 自动" else "测光 · 关"
-        styleChip(meterChip, meter)
-        frameChip.text = if (framed) "边框 · 开" else "边框 · 关"
-        styleChip(frameChip, framed)
-        evDial.thirds = evThirds
-        strengthRow.visibility = if (lut != 0) View.VISIBLE else View.GONE
-        strength.progress = (lutStrength * 100).roundToInt()
-        strengthValue.text = "${(lutStrength * 100).roundToInt()}%"
-        val adjusted = local.any { (k, v) -> initial[k] != v }
+        if (!::developButton.isInitialized) return
+        recipeLine.text = LookFamilies.recipeText(filmOn, printOn, CanisterView.displayName(FilmEngine.filmStocks[film]),
+            LookFamilies.paperName(FilmEngine.papers[paper]), lut)
+        formatName.text = spec.format.name
+        formatSpace.text = spec.space.label
+        (formatName.parent as View).contentDescription = "导出格式 ${spec.summary}"
         val count = if (uris.size > 1) " ${uris.size} 张" else ""
-        developButton.text = when {
-            developing -> "冲洗中…"
-            adjusted -> "按调整冲洗$count"
-            else -> "直接冲洗$count"
-        }
+        developButton.text = if (developing) "冲洗中…" else "冲洗$count"
         developButton.isEnabled = !developing && uris.isNotEmpty()
         developButton.alpha = if (developButton.isEnabled) 1f else 0.5f
-        adjustButton.text = if (adjusted) "参数（已调整）" else "调整全部参数"
-        adjustButton.isEnabled = !developing
-        adjustButton.alpha = if (developing) 0.5f else 1f
+        syncAdjust()
     }
 
     // ---- developing ----------------------------------------------------------------------
 
-    private data class Recipe(val filmOn: Boolean, val film: Int, val printOn: Boolean, val paper: Int,
-                              val lut: Int, val strength: Float, val ev: Float,
-                              val temp: Float, val tint: Float, val restore: Float, val edr: Float,
-                              val meter: Boolean = true)
+    private fun recipe() = LookRecipe(params(), filmOn, film, printOn, paper, if (lut == 0) null else LutLibrary.id(lut), lutStrength,
+        evThirds / 3f, temp, tint, restore, edr, meter, store[Settings.CHROMA_NR], store[Settings.RAW_DENOISE])
 
-    private fun recipe() = Recipe(filmOn, film, printOn, paper, lut, lutStrength, evThirds / 3f, temp, tint, restore, edr, meter)
-
-    private fun params(r: Recipe): Map<String, Float> = values.filmParams().toMutableMap().apply {
-        this["film"] = r.film.toFloat()
-        this["paper"] = r.paper.toFloat()
-        this["stage film"] = if (r.filmOn) 1f else 0f
-        this["stage print"] = if (r.printOn) 1f else 0f
+    private fun params(): Map<String, Float> = values.filmParams().toMutableMap().apply {
+        this["film"] = film.toFloat()
+        this["paper"] = paper.toFloat()
+        this["stage film"] = if (filmOn) 1f else 0f
+        this["stage print"] = if (printOn) 1f else 0f
         // a phone photo is already rendered: take its own contrast, saturation and clipped
         // shoulder back off before the film, which adds its own (the engine's scene restore)
-        this["stage restore"] = if (r.filmOn) r.restore else 0f
-        this["stage temp"] = r.temp
-        this["stage tint"] = r.tint
+        this["stage restore"] = if (filmOn) restore else 0f
+        this["stage temp"] = temp
+        this["stage tint"] = tint
         // a phone photo is a finished picture: without film it leaves as it came
         this["stage display"] = 1f
         // 测光 off: the picture's own brightness (no scene-restore auto exposure)
-        this["stage meter"] = if (r.meter) 1f else 0f
+        this["stage meter"] = if (meter) 1f else 0f
     }
 
-    /**
-     * 直出 with nothing on it (no film, no LUT, no exposure or colour change): the picture is
-     * not developed at all — shown as it is, and kept as the very file (a JPEG copied byte for
-     * byte; another format decoded at full size and saved as JPEG, untouched). For adding only
-     * a border. A RAW still needs developing, and does.
-     */
-    private fun straight(r: Recipe) = !r.filmOn && (r.lut == 0 || r.strength <= 0f) &&
-        r.ev == 0f && r.temp == 0f && r.tint == 0f
-
-    /** Worker thread: [bitmap] through the recipe (a CCD camera LUT runs on the CPU after it). */
-    private fun develop(bitmap: Bitmap, r: Recipe, longEdge: Int, iso: Int,
-                        dng: java.nio.ByteBuffer? = null, file: String? = null): Pair<Bitmap, org.photoall.film.engine.Developed> {
-        val digicam = LutLibrary.digicam(r.lut)?.takeIf { r.strength > 0f }
-        fun prepared(): FilmEngine = engine().also { e ->
-            if (digicam != null || r.lut == 0) e.setCreativeLut(null, LutLibrary.size, 0f)
-            else e.setCreativeLut(LutLibrary.table(this, r.lut), LutLibrary.size, r.strength)
-        }
-        // A camera RAW: scene light as it was, so no scene restore; exposed as the reference
-        // spektrafilm exposes (its own meter), the slider on top; the highlights held by the
-        // tone compression a camera RAW kept low for. Whatever goes wrong on the way falls
-        // back to the picture's way (see rawDevelop).
-        // without film (直出, or a LUT alone) a RAW is the phone's own rendering of it, as the
-        // album shows it (the system's decoder), not this engine's develop without film
-        val raw = if (r.filmOn) dng?.let { rawDevelop(it, bitmap, r, longEdge, ::prepared, file) } else null
-        lastRawUsed = raw != null
-        val developed = raw ?: prepared().develop(bitmap, params(r), DevelopOptions(maxLongEdge = longEdge, exposureEv = r.ev,
-            seed = Random.nextInt(), displayP3 = false))
-        val image = if (digicam == null) developed.bitmap else
-            Digicam.apply(this, developed.bitmap, digicam, iso = iso, strength = r.strength, seed = Random.nextInt())
-                .also { if (it !== developed.bitmap) developed.bitmap.recycle() }
-        if (raw == null) Edr.attach(image, bitmap, r.edr)
-        return image to developed
-    }
-
-    /** Whether the last develop took the RAW route, and why not when it did not. */
-    @Volatile private var lastRawUsed = false
     private var saidFallback: String? = null
-    @Volatile private var lastRawFallback: String? = null
-
-    /**
-     * Per file, whether its RAW develop passed the check against the phone's own rendering
-     * ("" passed, else why not), decided by its first develop and kept: checked again at
-     * every slider move, a file near the line went back and forth between the two ways
-     * (a Xiaomi 14 Ultra: an exposure slide jumped from dark to bright and noisy). Worker thread.
-     */
-    private val rawVerdict = HashMap<String, String>()
-
-    /**
-     * A phone's own RAW through the engine, guarded the way the camera's RAW had to be on
-     * phones we do not have (docs/COMPATIBILITY.md): sealed for good after the app died in
-     * one; refused when too large for the memory left; any engine error, and a result that
-     * is plainly wrong next to the phone's own rendering of the same file (blown out, black,
-     * a strong colour cast: a DNG this reader misread), fall back to the picture's way.
-     * Each fallback is noted for the diagnostics and said once.
-     */
-    private fun rawDevelop(buffer: java.nio.ByteBuffer, reference: Bitmap, r: Recipe, longEdge: Int,
-                           prepared: () -> FilmEngine, file: String? = null): org.photoall.film.engine.Developed? {
-        val quirks = getSharedPreferences("camera_quirks", MODE_PRIVATE)
-        fun fallback(reason: String, e: Throwable? = null): org.photoall.film.engine.Developed? {
-            lastRawFallback = reason
-            org.photoall.film.CrashReport.note(this, "导入 RAW 改按图片冲洗：$reason", e ?: IllegalStateException(reason))
-            return null
-        }
-        lastRawFallback = null
-        // decided already for this file: the picture's way again, said and noted the first time
-        file?.let { rawVerdict[it] }?.takeIf { it.isNotEmpty() }?.let { why -> lastRawFallback = why; return null }
-        // A RAW develop that took the app down seals RAW imports, but only for the build it
-        // happened on: an update may well have fixed it, so the next build tries once more
-        // (and seals again if it goes down too).
-        val build = runCatching { packageManager.getPackageInfo(packageName, 0).lastUpdateTime }.getOrDefault(0L)
-        if (quirks.getBoolean("import_raw_inflight", false))
-            quirks.edit().remove("import_raw_inflight").putBoolean("import_raw_sealed", true)
-                .putLong("import_raw_sealed_build", build).commit()
-        if (quirks.getBoolean("import_raw_sealed", false) && quirks.getLong("import_raw_sealed_build", -1L) != build)
-            quirks.edit().remove("import_raw_sealed").remove("import_raw_sealed_build").commit()
-        if (quirks.getBoolean("import_raw_sealed", false)) return fallback("上次按 RAW 冲洗时应用退出了，这台手机已停用 RAW 导入（更新应用后会再试）")
-        val bytes = buffer.capacity().toLong()
-        if (bytes > 200_000_000L) return fallback("文件太大（${bytes / 1_048_576} MB）")
-        val memory = android.app.ActivityManager.MemoryInfo().also {
-            getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(it)
-        }
-        if (memory.availMem < bytes * 6 + 300_000_000L) return fallback("可用内存不足（${memory.availMem / 1_048_576} MB）")
-        quirks.edit().putBoolean("import_raw_inflight", true).commit()
-        org.photoall.film.CrashReport.stage(this, "导入 RAW 冲洗（${bytes / 1_048_576} MB）")
-        val developed = try {
-            buffer.rewind()
-            // 测光 off: the RAW at its own exposure (and the file's baseline), not metered to mid-grey
-            prepared().developDng(listOf(buffer), params(r) + ("stage restore" to 0f), DevelopOptions(maxLongEdge = longEdge,
-                matchKey = if (r.meter) org.photoall.film.engine.REFERENCE_EXPOSURE else 0f,
-                exposureEv = r.ev, seed = Random.nextInt(), displayP3 = false, localTone = 0.6f,
-                chromaDenoise = store[Settings.CHROMA_NR], rawDenoise = store[Settings.RAW_DENOISE]))
-        } catch (e: Throwable) {
-            // a failed submission leaves the engine unusable: the picture's way gets a new one
-            if (e.message?.contains("DNG") != true) { runCatching { engine?.close() }; engine = null }
-            // a linear DNG (Samsung Expert RAW, Apple ProRAW): told in plain words, not as a failure
-            val msg = e.message.orEmpty()
-            if (msg.contains("linear DNG")) return fallback(if (msg.contains("52546"))
-                "这是线性 DNG（如三星 Expert RAW，JPEG XL 压缩），引擎暂不能按 RAW 冲洗；已用它内置的全尺寸成片冲洗，效果不受影响"
-                else "这是线性 DNG（如三星 Expert RAW、苹果 ProRAW），引擎暂不能按 RAW 冲洗；已用它内置的全尺寸成片冲洗，效果不受影响", e)
-            return fallback("引擎读不了这张 RAW：${e.message}", e)
-        } finally {
-            quirks.edit().remove("import_raw_inflight").commit()
-        }
-        if (file != null && rawVerdict[file] == "") return developed
-        val why = misread(developed.bitmap, reference)
-        if (file != null) rawVerdict[file] = why ?: ""
-        if (why != null) {
-            developed.bitmap.recycle()
-            return fallback(why)
-        }
-        return developed
-    }
-
-    /** A RAW develop plainly wrong next to the phone's own rendering, or null. */
-    private fun misread(out: Bitmap, reference: Bitmap): String? {
-        fun stats(b: Bitmap): FloatArray {
-            val small = Bitmap.createScaledBitmap(if (b.config == Bitmap.Config.HARDWARE) b.copy(Bitmap.Config.ARGB_8888, false) else b, 48, 48, true)
-            val px = IntArray(48 * 48).also { small.getPixels(it, 0, 48, 0, 0, 48, 48) }
-            var r = 0.0; var g = 0.0; var bl = 0.0; var white = 0
-            for (c in px) {
-                val cr = Color.red(c) / 255.0; val cg = Color.green(c) / 255.0; val cb = Color.blue(c) / 255.0
-                r += cr; g += cg; bl += cb
-                if (cr > 0.97 && cg > 0.97 && cb > 0.97) white++
-            }
-            val n = px.size.toDouble()
-            return floatArrayOf((r / n).toFloat(), (g / n).toFloat(), (bl / n).toFloat(), (white / n).toFloat())
-        }
-        val a = stats(out)
-        val b = stats(reference)
-        val luma = 0.2126f * a[0] + 0.7152f * a[1] + 0.0722f * a[2]
-        if (a[3] > 0.5f && a[3] > b[3] + 0.3f) return "成片大面积过曝（${(a[3] * 100).toInt()}%）"
-        if (luma < 0.02f) return "成片几乎全黑"
-        fun cast(x: Float, y: Float) = kotlin.math.abs(kotlin.math.ln((x + 0.01f) / (y + 0.01f)))
-        val limit = kotlin.math.ln(2.2f)
-        if (cast(a[0] / (a[1] + 0.01f), b[0] / (b[1] + 0.01f)) > limit ||
-            cast(a[2] / (a[1] + 0.01f), b[2] / (b[1] + 0.01f)) > limit) return "成片严重偏色"
-        return null
-    }
 
     private fun developPreview() {
         val src = source ?: return
@@ -888,7 +1012,7 @@ class ImportActivity : ComponentActivity() {
         busy.visibility = View.VISIBLE
         worker.later {
             val file = uris.getOrNull(current)?.toString()
-            val result = runCatching { if (straight(r)) src else develop(src, r, PREVIEW_EDGE, 200, sourceDng, file).first }
+            val result = runCatching { if (r.straight) src else developer.develop(src, r, PREVIEW_EDGE, 200, sourceDng, file).first }
             val measured = result.getOrNull()?.let { runCatching { ScopeView.measure(it) }.getOrNull() }
             runOnUiThread {
                 if (ticket != request) return@runOnUiThread
@@ -898,7 +1022,7 @@ class ImportActivity : ComponentActivity() {
                     Edr.fitWindow(window, it)
                     scope.show(measured)
                     busy.visibility = View.GONE
-                    val why = lastRawFallback
+                    val why = developer.lastRawFallback
                     if (sourceDng != null && why != null && why != saidFallback) {
                         saidFallback = why
                         android.widget.Toast.makeText(this, "这张 RAW 改按普通照片冲洗：$why", android.widget.Toast.LENGTH_LONG).show()
@@ -913,161 +1037,74 @@ class ImportActivity : ComponentActivity() {
         developing = true
         haptics.play(Haptics.Event.SEGMENT)
         syncPanel()
+        // kept for the next import: 上次, and where it starts
+        tunePrefs.edit().putString(LAST_PARAMS, org.json.JSONObject().apply {
+            for ((k, v) in engineValues()) put(k, v.toDouble())
+        }.toString()).apply()
+        if (framed) developHere() else sendToQueue()
+    }
+
+    /** Into the background queue, whose screen takes over from this one. */
+    private fun sendToQueue() {
+        val r = recipe()
+        val list = uris
+        val quality = store[Settings.JPEG_QUALITY].toInt()
+        val private = store.flag(Settings.PRIVATE_PHOTOS)
+        busy.text = "正在排队…"; busy.visibility = View.VISIBLE
+        thumbWorker.later {
+            val lost = ExportQueue.add(applicationContext, list, r, spec, quality, private, store.longEdge)
+            runOnUiThread {
+                developing = false
+                if (lost > 0) android.widget.Toast.makeText(this, "$lost 张读不到原图，没有排进去", android.widget.Toast.LENGTH_LONG).show()
+                if (lost == list.size) { busy.text = "读不到原图"; haptics.play(Haptics.Event.ERROR); syncPanel(); return@runOnUiThread }
+                ExportQueue.start(applicationContext)
+                if (isFinishing) return@runOnUiThread
+                org.photoall.film.ui.PageMotion.start(this, Intent(this, ExportQueueActivity::class.java))
+                finish()
+            }
+        }
+    }
+
+    /** 边框 on: developed while it is waited for, then each picture to the border page. */
+    private fun developHere() {
         val r = recipe()
         val list = uris
         val quality = store[Settings.JPEG_QUALITY].toInt()
         val private = store.flag(Settings.PRIVATE_PHOTOS)
         val longEdge = store.longEdge
-        toFrame.clear()
+        // the border page needs a file it can open
+        val file = spec.copy(withJpeg = true)
         worker.later {
-            var done = 0
+            val frameUris = ArrayList<Uri>()
             var failed = 0
+            var why = ""
             for ((i, uri) in list.withIndex()) {
                 runOnUiThread { busy.text = "冲洗中 ${i + 1} / ${list.size}…"; busy.visibility = View.VISIBLE }
-                val ok = runCatching { developOne(uri, r, quality, private, longEdge) }
-                    .onFailure { android.util.Log.e("FilmImport", "develop $uri", it) }.isSuccess
-                if (ok) done++ else failed++
+                runCatching { developer.save(uri, r, file, quality, private, longEdge) }
+                    .onSuccess { saved ->
+                        saved.thumb.recycle()
+                        saved.shown?.let { frameUris += it }
+                        if (saved.notes.isNotEmpty()) runOnUiThread {
+                            android.widget.Toast.makeText(applicationContext, saved.notes.joinToString("；"), android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    .onFailure { failed++; why = it.message ?: ""; android.util.Log.e("FilmImport", "develop $uri", it) }
             }
             runOnUiThread {
                 developing = false
                 syncPanel()
                 haptics.play(if (failed == 0) Haptics.Event.DEVELOPED else Haptics.Event.ERROR)
-                busy.text = if (failed == 0) "已冲洗 $done 张，存进相册" else "冲洗 $done 张，$failed 张失败"
+                busy.text = if (failed == 0) "已冲洗 ${frameUris.size} 张，存进相册" else "冲洗 ${frameUris.size} 张，$failed 张失败：$why"
                 busy.visibility = View.VISIBLE
-                // straight on to the border page, the pictures one after another
-                val frames = if (framed) ArrayList(toFrame) else ArrayList()
-                if (frames.isNotEmpty()) main.postDelayed({
+                // straight on to the new Frame studio with developed photo URIs
+                if (frameUris.isNotEmpty()) main.postDelayed({
                     if (isFinishing) return@postDelayed
-                    startActivity(frames.first().putParcelableArrayListExtra(FrameActivity.QUEUE, ArrayList(frames.drop(1))))
+                    org.photoall.film.ui.PageMotion.start(this, studio.photoall.platform.Workspace.intentMany(this, "frame", frameUris, private))
                     if (failed == 0) finish()
                 }, 500)
-                else if (failed == 0) main.postDelayed({ if (!isFinishing) finish() }, 700)
             }
         }
     }
-
-    /** Worker thread: one picture, full size, into the album with its recipe and a log. */
-    private fun developOne(uri: Uri, r: Recipe, quality: Int, private: Boolean, longEdge: Int) {
-        val start = System.nanoTime()
-        // 直出 with nothing on it: kept as it is (a RAW as the system renders it, see keepAsItIs)
-        if (straight(r)) return keepAsItIs(uri, r, quality, private, start)
-        // an import comes out at the original's own size (up to the engine's 原尺寸, 8192), not
-        // at the camera's 冲洗尺寸 (4096 by default, a 12 MP result); that setting is only the
-        // step-down when the memory left would not hold the original, and the step-down is told
-        val (edge, reduced) = importEdge(uri, longEdge)
-        if (reduced != null) runOnUiThread {
-            android.widget.Toast.makeText(this, reduced, android.widget.Toast.LENGTH_LONG).show()
-        }
-        val bitmap = decode(uri, edge) ?: error("读不出照片")
-        val shot = ShotInfo.read(this, uri)
-        val (image, developed) = develop(bitmap, r, maxOf(bitmap.width, bitmap.height), shot?.iso ?: 200, readDng(uri), uri.toString())
-        if (image !== bitmap) bitmap.recycle()
-        val stock = FilmEngine.filmStocks[r.film]
-        val paperName = FilmEngine.papers[r.paper]
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-        val name = "FILM_${stamp}_${(if (r.filmOn) stock else "digital").replace(Regex("[^a-z0-9]+"), "-")}.jpg"
-        val text = LookFamilies.recipeText(r.filmOn, r.printOn, stock, paperName, r.lut)
-        val saved = Photos.saveJpeg(this, image, name, quality, "$text · 导入", shot, private)
-        toFrame += frameIntent(saved, name, if (r.filmOn) stock else "", "$text · 导入", shot, private)
-        val log = ShotLog()
-        log.put("拍摄", "来源", "导入的照片")
-        log.put("拍摄", "冲洗方式", if (lastRawUsed) "按 RAW" else lastRawFallback?.let { "按图片（$it）" } ?: "按图片")
-        log.put("拍摄", "原图尺寸", "${bitmap.width}x${bitmap.height}（按原图尺寸冲洗，长边上限 $edge${reduced?.let { "；$it" } ?: ""}）")
-        log.put("胶片配方", "配方", text)
-        log.put("胶片配方", "曝光", "%+.2f EV".format(Locale.US, r.ev))
-        if (r.lut != 0) log.put("胶片配方", "LUT 强度", "%.0f%%".format(Locale.US, r.strength * 100))
-        log.put("胶片配方", "微调", "色温 %+.0f · 色调 %+.0f · 场景还原 %.0f%% · EDR %s".format(Locale.US,
-            r.temp * 100, r.tint * 100, r.restore * 100, if (Edr.supported && image.hasGainmap()) "+%.1f 档".format(Locale.US, r.edr) else "关"))
-        log.putEngine(developed.info)
-        log.put("冲洗结果", "文件", name)
-        log.put("冲洗结果", "成片尺寸", "${image.width}x${image.height}")
-        log.put("冲洗结果", "冲洗用时", "%.2f 秒".format(Locale.US, (System.nanoTime() - start) / 1e9))
-        log.put("冲洗结果", "GPU 时间", "%.1f ms".format(Locale.US, developed.gpuMs))
-        log.save(this, name)
-        image.recycle()
-    }
-
-    /**
-     * The long edge an import develops at: the original's (at most [IMPORT_MAX_EDGE], the
-     * engine's 原尺寸). When the memory left would not hold that develop, the camera's
-     * 冲洗尺寸 [fallback] instead, with the words saying so (null when not reduced).
-     */
-    private fun importEdge(uri: Uri, fallback: Int): Pair<Int, String?> {
-        val size = runCatching {
-            val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, o) }
-            if (o.outWidth > 0 && o.outHeight > 0) o.outWidth to o.outHeight else null
-        }.getOrNull() ?: runCatching {
-            // HEIC / DNG the bounds reader may not know: the decoder's header
-            var wh: Pair<Int, Int>? = null
-            ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { d, info, _ ->
-                wh = info.size.width to info.size.height
-                d.setTargetSize(1, 1)
-            }.recycle()
-            wh
-        }.getOrNull() ?: return IMPORT_MAX_EDGE to null
-        val long = maxOf(size.first, size.second)
-        val edge = minOf(long, IMPORT_MAX_EDGE)
-        val k = edge.toDouble() / long
-        val pixels = (size.first * k) * (size.second * k)
-        // the decoded picture, the engine's copies and the result: ~6 RGBA copies, plus headroom
-        val need = (pixels * 4 * 6).toLong() + 300_000_000L
-        val memory = android.app.ActivityManager.MemoryInfo().also {
-            getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(it)
-        }
-        if (edge > fallback && memory.availMem < need)
-            return fallback to "内存不足，这张按长边 $fallback 冲洗（原图长边 $long）"
-        return edge to null
-    }
-
-    /** The border page for a picture just saved: blank to begin with (no border, no layout). */
-    private fun frameIntent(uri: Uri, name: String, film: String, description: String, shot: ShotInfo?, private: Boolean) =
-        Intent(this, FrameActivity::class.java)
-            .putExtra(FrameActivity.URI, uri)
-            .putExtra(FrameActivity.NAME, name)
-            .putExtra(FrameActivity.FRAME, 1)
-            .putExtra(FrameActivity.FILM, film)
-            .putExtra(FrameActivity.TAKEN, shot?.takenMs ?: System.currentTimeMillis())
-            .putExtra(FrameActivity.PRIVATE, private)
-            .putExtra(FrameActivity.DESCRIPTION, description)
-            .putExtra(FrameActivity.BLANK, true)
-
-    /** 直出 with nothing on it: the picture into the album untouched (see [straight]). */
-    private fun keepAsItIs(uri: Uri, r: Recipe, quality: Int, private: Boolean, start: Long) {
-        val shot = ShotInfo.read(this, uri)
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-        val name = "FILM_${stamp}_straight.jpg"
-        val text = "直出 · 导入"
-        val mime = contentResolver.getType(uri) ?: ""
-        val copied = mime == "image/jpeg"
-        val saved = if (copied) Photos.saveCopy(this, uri, name, "image/jpeg", text, private)
-        else {
-            // not a JPEG (HEIC, PNG…): its pixels as they are, at full size, as a JPEG
-            val bitmap = decode(uri, 8192) ?: error("读不出照片")
-            Photos.saveJpeg(this, bitmap, name, quality, text, shot, private).also { bitmap.recycle() }
-        }
-        toFrame += frameIntent(saved, name, "", text, shot, private)
-        val log = ShotLog()
-        log.put("拍摄", "来源", "导入的照片")
-        log.put("拍摄", "冲洗方式", if (copied) "直出：原文件原样存入，未经任何处理" else "直出：原图像素原样存为 JPEG（原格式 ${mime.ifEmpty { "未知" }}）")
-        log.put("胶片配方", "配方", "直出（不用胶卷、LUT、相纸）")
-        log.put("冲洗结果", "文件", name)
-        log.put("冲洗结果", "用时", "%.2f 秒".format(Locale.US, (System.nanoTime() - start) / 1e9))
-        log.save(this, name)
-    }
-
-    /** The file as a DNG in native memory when it is one (a TIFF), else null. At most 400 MB. */
-    private fun readDng(uri: Uri): java.nio.ByteBuffer? = RawSource.read(contentResolver, uri)
-
-    /** At most [edge] px on the long side, upright, 8-bit sRGB in memory the engine can read. */
-    private fun decode(uri: Uri, edge: Int): Bitmap? = runCatching {
-        ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { decoder, info, _ ->
-            val s = minOf(1f, edge.toFloat() / maxOf(info.size.width, info.size.height))
-            decoder.setTargetSize(maxOf(1, (info.size.width * s).roundToInt()), maxOf(1, (info.size.height * s).roundToInt()))
-            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-            decoder.setTargetColorSpace(android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB))
-        }.let { if (it.config == Bitmap.Config.ARGB_8888) it else it.copy(Bitmap.Config.ARGB_8888, false) }
-    }.getOrNull()
 
     /** The settings the engine develops with, apart from the film and paper the strip picks. */
     private fun engineParam(setting: Setting) = setting.group.isNotEmpty() &&
@@ -1091,10 +1128,7 @@ class ImportActivity : ComponentActivity() {
         haptics.play(Haptics.Event.SEGMENT)
         mainPanel.visibility = View.GONE
         thumbScroll.visibility = View.GONE
-        // film and paper are chosen by now: the picture takes the strip's room too
-        pickerStrip.visibility = View.GONE
-        (preview.layoutParams as FrameLayout.LayoutParams).bottomMargin = 0
-        preview.requestLayout()
+        slot.visibility = View.GONE
         panel.visibility = View.VISIBLE
         panel.translationY = (root.height / 2).toFloat()
         panel.animate().translationY(0f).setDuration(320).setInterpolator(LookPicker.EASE).start()
@@ -1108,26 +1142,28 @@ class ImportActivity : ComponentActivity() {
             .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f)).withEndAction {
                 panel.visibility = View.GONE
                 mainPanel.visibility = View.VISIBLE
-                pickerStrip.visibility = View.VISIBLE
-                (preview.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(STRIP)
-                preview.requestLayout()
+                slot.visibility = View.VISIBLE
                 thumbScroll.visibility = if (uris.size > 1) View.VISIBLE else View.GONE
                 syncPanel()
             }.start()
     }
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
+    /** As many as the system's picker lets be chosen at once (it refuses a larger number), at most [MAX]. */
+    private fun pickLimit() = if (android.os.Build.VERSION.SDK_INT >= 33)
+        minOf(MAX, android.provider.MediaStore.getPickImagesMaxLimit()) else MAX
 
-    /** The look strip's height over the picture's foot: its fade, marker, cans and family tabs. */
-    private val STRIP = 18 + 4 + 2 + 88 + 2 + 36 + 6 - 24
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
 
     companion object {
         const val URIS = "uris"
-        private const val MAX = 30
-        private const val SIDE = 72 // dp either side of the exposure ruler and the strength bar
+        /** The engine parameters the last import was developed with. */
+        private const val LAST_PARAMS = "last_params"
+        private const val MAX = 100
+        /** The fourth tab, after 胶卷, 相纸 and LUT. */
+        private const val ADJUST = 3
+        /** dp: the look strip (marker, cans, families), and 调整 within the same. */
+        private const val SLOT = 128
         private const val PREVIEW_EDGE = 1280
-        /** An import's largest long edge: the engine's 原尺寸 (the camera's largest 冲洗尺寸). */
-        private val IMPORT_MAX_EDGE = org.photoall.film.settings.Settings.longEdges.last()
         private const val DARK = 0xff121110.toInt()
         private const val LIGHT = 0xfff2f0ea.toInt()
     }

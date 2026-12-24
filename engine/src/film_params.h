@@ -49,7 +49,7 @@ struct alignas(16) FilmParams
   float halation_midtones = 0.0f;
   int32_t hal_bnc = 3;
   float hal_dec = 0.5f;
-  float scat_amt = 0.2f;
+  float scat_amt = 1.0f;
   float halation_strength[4] = {1.0f, 1.0f, 1.0f, 0.0f};
   int32_t grain = 1;
   float grain_size = 1.0f;
@@ -113,8 +113,56 @@ constexpr int kReferenceFilm = 4; // kodak portra 400
 // Which parts of the process run. Film off: the scene under a neutral tone curve
 // (raw sources) or as shot. Print off: the film scanned directly; slides are already
 // positive, negatives are inverted like a lab scanner, calibrated per stock.
+// A film of the user's own (胶卷工坊): the base film's data (its spectral sensitivity, dye
+// density and density model rows of filmsim.lut) blended with a second film of the same kind
+// and each layer's sensitivity moved along the spectrum. It develops under the base film's
+// index, so the base's balance and band tables still apply; each layer's sensitivity keeps the
+// base's total, so grey stays near grey. base < 0: the stocks as shipped.
+// "lab base", "lab mix" (film indices, -1 none), "lab amount" (0..1 of mix),
+// "lab shift r" / "g" / "b" (nm, + toward the red end, -40..40).
+//
+// The film's roots, made over its rows (each neutral as it comes; the same numbers the
+// reference spektrafilm's profiles hold, so a film made here can be made there alike):
+//  sensitivity  "lab width r/g/b"     each layer's band stretched about its peak (x0.5..2)
+//  dyes         "lab dye shift c/m/y" each dye's absorption moved (nm, -40..40)
+//               "lab dye width c/m/y" and stretched about its peak (x0.5..2)
+//               "lab mask"            the base's density, a negative's orange mask (x0..2)
+//  curve        "lab contrast r/g/b"  each layer's slope, about log exposure 0 (x0.4..2.5)
+//               "lab latitude"        the three emulsions' centres spread apart (x0.5..2)
+//               "lab toe" / "lab shoulder"  the fast / slow emulsion's softness (x0.4..3)
+//               "lab dmax"            every emulsion's density (x0.5..1.5)
+//               "lab speed r/g/b"     each layer faster (+) or slower, log10 exposure (-1..1)
+//  couplers     "lab coupler r/g/b"   each layer's inhibitors on itself and the others (x0..3)
+//  grain        "lab grain"           the particles' area (x0.25..4)
+//  halation     "lab halation"        the light back from the base (x0..4)
+struct CustomStock
+{
+  int base = -1;
+  int mix = -1;
+  float amount = 0.0f;
+  float shift[3] = {0.0f, 0.0f, 0.0f};
+  float width[3] = {1.0f, 1.0f, 1.0f};
+  float dye_shift[3] = {0.0f, 0.0f, 0.0f};
+  float dye_width[3] = {1.0f, 1.0f, 1.0f};
+  float mask = 1.0f;
+  float contrast[3] = {1.0f, 1.0f, 1.0f};
+  float latitude = 1.0f;
+  float toe = 1.0f;
+  float shoulder = 1.0f;
+  float dmax = 1.0f;
+  float speed[3] = {0.0f, 0.0f, 0.0f};
+  float coupler[3] = {1.0f, 1.0f, 1.0f};
+  float grain = 1.0f;
+  float halation = 1.0f;
+  /** Any root moved from the base as it comes (its dyes or density, not only its sensitivity). */
+  bool roots() const;
+  bool operator==(const CustomStock &o) const;
+  bool operator!=(const CustomStock &o) const { return !(*this == o); }
+};
+
 struct Stages
 {
+  CustomStock custom;
   bool film = true;
   bool print = true;
   // 8-bit sources only, 0..1: how much of a camera's own rendering (saturation, contrast,
@@ -142,9 +190,9 @@ struct Stages
   float diff_warm = 0.0f;
   // The scanner: its softness (pixels of blur), sharpening (amount, radius in pixels) and
   // black / white points (linear levels).
-  // The reference spektrafilm's scanner sharpens a little (fitted on a photo, with its grain).
+  // The reference spektrafilm's scanner sharpens at (0.7, 0.7) (fitted on a photo, with its grain).
   float scan_blur = 0.0f;
-  float scan_sharp = 0.3f;
+  float scan_sharp = 0.7f;
   float scan_radius = 0.7f;
   // The developer's own spread with grain on (spektrafilm's grain blur): a Gaussian of
   // this many output pixels over the developed film, softening the grain's finest speckle.
@@ -156,6 +204,14 @@ struct Stages
   bool negative = false;
   float black = 0.0f;
   float white = 1.0f;
+  // "stage white mode": true = 完整扩展 (expand film/paper reference white to output white,
+  // preserving float highlights & shadows without content-based auto exposure);
+  // false = 原始白位 (keep raw physical film/paper base white without output white-point stretch).
+  bool white_expand = true;
+  // Raw sources: "stage clip ev", 0..4. A sensor-saturated pixel only says the light was at least
+  // that bright; this many stops of extra energy are given to the truly clipped pixels (lamps, the
+  // sun), so halation, scatter and diffusion respond as to a real light source. 0 adds nothing.
+  float clip_ev = 0.0f;
 };
 // "stage film" / "stage print" (0 off, otherwise on), "stage restore" (0..1); false for other names.
 bool set_stage(Stages &stages, std::string_view name, float value);
@@ -165,6 +221,6 @@ constexpr bool is_positive_film(int film) { return film >= 16 && film <= 19 || f
 
 // Resolves the filter_c sentinels into fitted filter values for the paper.
 // The user's ev_paper (or ev_film for scanned negatives) stays an offset on top.
-FilmParams resolve_auto_balance(const FilmParams &params);
+FilmParams resolve_auto_balance(const FilmParams &params, const CustomStock *custom = nullptr);
 
 } // namespace film

@@ -24,19 +24,53 @@ class Look(
     /** Grading: shadows, midtones, highlights × (hue 0..360, amount 0..100, luminance -100..100), blending, balance. */
     val wheels: FloatArray = WHEELS_DEFAULT.copyOf(),
 ) {
-    fun copy() = Look(v.copyOf(), Array(4) { curves[it].copyOf() }, hsl.copyOf(), wheels.copyOf())
+    /** 滤镜: a LUT of the library (its index, 0 none), how strong (0..100), its table (shared, never changed). */
+    var lut = 0
+    var lutAmount = 100f
+    var lutTable: ByteArray? = null
+    var lutSize = 33
+    val lutOn get() = lut != 0 && lutTable != null && lutAmount > 0f
+    /** 质感: a made-in-code look (录像带, 套色印刷) by its id, null none; how strong (0..100); its noise. */
+    var analog: String? = null
+    var analogAmount = 100f
+    var analogSeed = 7
+    val analogOn get() = analog != null && analogAmount > 0f
+
+    fun copy() = Look(v.copyOf(), Array(4) { curves[it].copyOf() }, hsl.copyOf(), wheels.copyOf()).also {
+        it.lut = lut; it.lutAmount = lutAmount; it.lutTable = lutTable; it.lutSize = lutSize
+        it.analog = analog; it.analogAmount = analogAmount; it.analogSeed = analogSeed
+    }
+
+    /**
+     * 质感 over [b] (graded, uncropped or cropped): a new bitmap, or [b] itself when off. Last of
+     * the colour steps, after 柔光, before the vignette (the tape and the print take the picture
+     * as it is).
+     */
+    fun applyAnalog(b: android.graphics.Bitmap): android.graphics.Bitmap {
+        val a = org.photoall.film.engine.Analog.look(analog)?.takeIf { analogAmount > 0f } ?: return b
+        return org.photoall.film.engine.Analog.apply(b, a, analogAmount / 100f, analogSeed)
+    }
+
+    /** 滤镜's LUT over [px] (before every other step, as a filter goes on first), mixed in by its strength. */
+    fun applyLut(px: IntArray, from: Int, to: Int) {
+        val t = lutTable ?: return
+        if (lut == 0 || lutAmount <= 0f) return
+        lutOver(px, from, to, t, lutSize, lutAmount / 100f)
+    }
 
     fun curveEdited(i: Int) = !curves[i].contentEquals(IDENTITY)
     val curvesEdited get() = (0..3).any { curveEdited(it) }
     val hslEdited get() = hsl.any { it != 0f }
     fun bandEdited(b: Int) = hsl[b * 3] != 0f || hsl[b * 3 + 1] != 0f || hsl[b * 3 + 2] != 0f
     val wheelsEdited get() = !wheels.contentEquals(WHEELS_DEFAULT)
-    val edited get() = v.any { it != 0f } || curvesEdited || hslEdited || wheelsEdited
+    val edited get() = v.any { it != 0f } || curvesEdited || hslEdited || wheelsEdited || lutOn || analogOn
 
     fun resetCurves() { for (i in 0..3) curves[i] = IDENTITY.copyOf() }
     fun resetAll() {
         v.fill(0f); resetCurves(); hsl.fill(0f)
         WHEELS_DEFAULT.copyInto(wheels)
+        lut = 0; lutAmount = 100f; lutTable = null
+        analog = null; analogAmount = 100f
     }
 
     /** One band of the mixer: its name, the hue it is centred on, the colour shown for it. */
@@ -50,6 +84,40 @@ class Look(
         const val BLEND = 9
         const val BALANCE = 10
         val WHEELS_DEFAULT = floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 50f, 0f)
+    }
+}
+
+/**
+ * A LUT of the library ([t]: n³ RGB8, red fastest, sRGB in and out) over [px], trilinear,
+ * mixed with the picture by [amount] (0..1).
+ */
+fun lutOver(px: IntArray, from: Int, to: Int, t: ByteArray, n: Int, amount: Float) {
+    val k = (n - 1) / 255f
+    val n2 = n * n
+    val keep = 1f - amount
+    for (i in from until to) {
+        val c = px[i]
+        val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
+        val fr = r * k; val fg = g * k; val fb = b * k
+        val r0 = min(fr.toInt(), n - 2); val g0 = min(fg.toInt(), n - 2); val b0 = min(fb.toInt(), n - 2)
+        val dr = fr - r0; val dg = fg - g0; val db = fb - b0
+        val i000 = (b0 * n2 + g0 * n + r0) * 3
+        val i100 = i000 + 3; val i010 = i000 + n * 3; val i110 = i010 + 3
+        val i001 = i000 + n2 * 3; val i101 = i001 + 3; val i011 = i001 + n * 3; val i111 = i011 + 3
+        var o = c and 0xff000000.toInt()
+        for (ch in 0 until 3) {
+            fun v(j: Int) = (t[j + ch].toInt() and 255).toFloat()
+            val c00 = v(i000) + (v(i100) - v(i000)) * dr
+            val c10 = v(i010) + (v(i110) - v(i010)) * dr
+            val c01 = v(i001) + (v(i101) - v(i001)) * dr
+            val c11 = v(i011) + (v(i111) - v(i011)) * dr
+            val c0 = c00 + (c10 - c00) * dg
+            val c1 = c01 + (c11 - c01) * dg
+            val src = if (ch == 0) r else if (ch == 1) g else b
+            val q = ((c0 + (c1 - c0) * db) * amount + src * keep + 0.5f).toInt().coerceIn(0, 255)
+            o = o or (q shl (16 - 8 * ch))
+        }
+        px[i] = o
     }
 }
 
@@ -109,7 +177,7 @@ class Grade(look: Look) {
 
     init {
         val v = look.v
-        identity = A.entries.all { it == A.VIGNETTE || v[it.ordinal] == 0f } &&
+        identity = A.entries.all { it == A.VIGNETTE || it == A.GLOW || v[it.ordinal] == 0f } &&
             !look.curvesEdited && !look.hslEdited && !look.wheelsEdited
 
         val ev = v[A.EXPOSURE.ordinal] / 100f * 2f

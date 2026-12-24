@@ -25,6 +25,24 @@ import javax.microedition.khronos.opengles.GL10
 class FilmViewfinder(context: Context) : GLSurfaceView(context), GLSurfaceView.Renderer, Preview.SurfaceProvider {
 
     private var program = 0
+    private var uCameraLoc = -1
+    private var uSoftenLoc = -1
+    private var uSatLoc = -1
+    private var uGrainLoc = -1
+    private var uGrainSeedLoc = -1
+    private var uGrainCellLoc = -1
+    private var uLutLoc = -1
+    private var uHasLutLoc = -1
+    private var uLutMapLoc = -1
+    private var uTransformLoc = -1
+    private var uPeakingLoc = -1
+    private var uGainLoc = -1
+    private var uFilmLoc = -1
+    private var uTexelLoc = -1
+    private var uPatchLoc = -1
+    private var uShiftLoc = -1
+    private var uScaleLoc = -1
+    private var uGhostLoc = -1
     private var cameraTexture = 0
     private var lutTexture = 0
     private var lutSize = 0
@@ -54,6 +72,13 @@ class FilmViewfinder(context: Context) : GLSurfaceView(context), GLSurfaceView.R
      * the meter and the viewfinder shows it as metered.
      */
     @Volatile var gain = 1f
+
+    /**
+     * > 0: the linear gain the RAW develop will give this frame (its meter, see
+     * PreviewMeter.mean), shown in place of [gain], so the viewfinder is as bright as the
+     * photo will be. 0: off ([gain] only).
+     */
+    @Volatile var develop = 0f
         set(value) { field = value; requestRender() }
 
     /**
@@ -235,6 +260,24 @@ class FilmViewfinder(context: Context) : GLSurfaceView(context), GLSurfaceView.R
         surfaceGeneration++
         // not while the engine compiles its Vulkan kernels (same Mali compiler, see the lock)
         program = synchronized(org.photoall.film.engine.FilmEngine.shaderCompileLock) { buildProgram() }
+        uCameraLoc = GLES30.glGetUniformLocation(program, "uCamera")
+        uSoftenLoc = GLES30.glGetUniformLocation(program, "uSoften")
+        uSatLoc = GLES30.glGetUniformLocation(program, "uSat")
+        uGrainLoc = GLES30.glGetUniformLocation(program, "uGrain")
+        uGrainSeedLoc = GLES30.glGetUniformLocation(program, "uGrainSeed")
+        uGrainCellLoc = GLES30.glGetUniformLocation(program, "uGrainCell")
+        uLutLoc = GLES30.glGetUniformLocation(program, "uLut")
+        uHasLutLoc = GLES30.glGetUniformLocation(program, "uHasLut")
+        uLutMapLoc = GLES30.glGetUniformLocation(program, "uLutMap")
+        uTransformLoc = GLES30.glGetUniformLocation(program, "uTransform")
+        uPeakingLoc = GLES30.glGetUniformLocation(program, "uPeaking")
+        uGainLoc = GLES30.glGetUniformLocation(program, "uGain")
+        uFilmLoc = GLES30.glGetUniformLocation(program, "uFilm")
+        uTexelLoc = GLES30.glGetUniformLocation(program, "uTexel")
+        uPatchLoc = GLES30.glGetUniformLocation(program, "uPatch")
+        uShiftLoc = GLES30.glGetUniformLocation(program, "uShift")
+        uScaleLoc = GLES30.glGetUniformLocation(program, "uScale")
+        uGhostLoc = GLES30.glGetUniformLocation(program, "uGhost")
         val textures = IntArray(2)
         GLES30.glGenTextures(2, textures, 0)
         cameraTexture = textures[0]
@@ -246,6 +289,8 @@ class FilmViewfinder(context: Context) : GLSurfaceView(context), GLSurfaceView.R
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        directSurface?.release()
+        directSurface = null
         surfaceTexture?.release()
         surfaceTexture = SurfaceTexture(cameraTexture).apply {
             setOnFrameAvailableListener {
@@ -282,37 +327,37 @@ class FilmViewfinder(context: Context) : GLSurfaceView(context), GLSurfaceView.R
         GLES30.glUseProgram(program)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexture)
-        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uCamera"), 0)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uSoften"), soften)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uSat"), saturation)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uGrain"), grain)
+        GLES30.glUniform1i(uCameraLoc, 0)
+        GLES30.glUniform1f(uSoftenLoc, soften)
+        GLES30.glUniform1f(uSatLoc, saturation)
+        GLES30.glUniform1f(uGrainLoc, grain)
         grainFrame = (grainFrame + 1) and 1023
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uGrainSeed"), grainFrame * 0.6180339f)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uGrainCell"), (resources.displayMetrics.density * 0.9f).coerceAtLeast(1f))
+        GLES30.glUniform1f(uGrainSeedLoc, grainFrame * 0.6180339f)
+        GLES30.glUniform1f(uGrainCellLoc, (resources.displayMetrics.density * 0.9f).coerceAtLeast(1f))
         pendingLut?.let { (data, size) -> pendingLut = null; uploadLut(data, size) }
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexture)
-        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uLut"), 1)
-        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uHasLut"), if (lutSize > 0) 1 else 0)
+        GLES30.glUniform1i(uLutLoc, 1)
+        GLES30.glUniform1i(uHasLutLoc, if (lutSize > 0) 1 else 0)
         val n = lutSize.coerceAtLeast(1).toFloat()
-        GLES30.glUniform2f(GLES30.glGetUniformLocation(program, "uLutMap"), (n - 1f) / n, 0.5f / n)
+        GLES30.glUniform2f(uLutMapLoc, (n - 1f) / n, 0.5f / n)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(program, "uTransform"), 1, false, transform, 0)
-        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uPeaking"), if (peaking) 1 else 0)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uGain"), gain * Math.pow(2.0, exposure.toDouble()).toFloat())
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uFilm"), Math.pow(2.0, filmEv.toDouble()).toFloat())
+        GLES30.glUniformMatrix4fv(uTransformLoc, 1, false, transform, 0)
+        GLES30.glUniform1i(uPeakingLoc, if (peaking) 1 else 0)
+        GLES30.glUniform1f(uGainLoc, (if (develop > 0f) develop else gain) * Math.pow(2.0, exposure.toDouble()).toFloat())
+        GLES30.glUniform1f(uFilmLoc, Math.pow(2.0, filmEv.toDouble()).toFloat())
         // One sensor-buffer texel in texture coordinates, for the edge detector.
-        GLES30.glUniform2f(GLES30.glGetUniformLocation(program, "uTexel"),
+        GLES30.glUniform2f(uTexelLoc,
             1f / bufferWidth.coerceAtLeast(1), 1f / bufferHeight.coerceAtLeast(1))
         // the patch in GL's window coordinates (origin at the bottom left)
         val pr = patch
         val pg = patchGhost
-        GLES30.glUniform4f(GLES30.glGetUniformLocation(program, "uPatch"), pr[0], height - pr[3], pr[2], height - pr[1])
+        GLES30.glUniform4f(uPatchLoc, pr[0], height - pr[3], pr[2], height - pr[1])
         val sh = imageShift
-        GLES30.glUniform2f(GLES30.glGetUniformLocation(program, "uShift"),
+        GLES30.glUniform2f(uShiftLoc,
             2f * sh[0] / width.coerceAtLeast(1), -2f * sh[1] / height.coerceAtLeast(1))
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uScale"), imageScale)
-        GLES30.glUniform2f(GLES30.glGetUniformLocation(program, "uGhost"), pg[0], -pg[1])
+        GLES30.glUniform1f(uScaleLoc, imageScale)
+        GLES30.glUniform2f(uGhostLoc, pg[0], -pg[1])
 
         fillQuad()
         val stride = 4 * 4
@@ -428,16 +473,9 @@ class FilmViewfinder(context: Context) : GLSurfaceView(context), GLSurfaceView.R
                                + texture(uCamera, t + oy).rgb + texture(uCamera, t - oy).rgb);
                 c = mix(c, b, 0.8 * uSoften);
               }
-              if (uGain != 1.0) { // sRGB -> linear, the gain, back
-                vec3 l = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)) * uGain;
-                l = clamp(l, 0.0, 1.0);
-                c = mix(12.92 * l, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, l));
-              }
-              if (uFilm != 1.0) {
-                // the EV dial as the film's exposure (a RAW): brighter, the mid tones lift and the
-                // highlights roll off towards white as on film (an extended Reinhard whose white is
-                // the gain: black and white stay put); darker, a plain scale
-                vec3 l = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)) * uFilm;
+              if (uGain != 1.0 || uFilm != 1.0) {
+                // Combine uGain and uFilm in linear space before clamping so dark-scene gain + negative EV never hard-clips to grey.
+                vec3 l = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)) * (uGain * uFilm);
                 if (uFilm > 1.0) { // on the luminance, the colour carried along (a film keeps its hues brightening)
                   float y = max(dot(l, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
                   float yd = y * (1.0 + y / (uFilm * uFilm)) / (1.0 + y);
@@ -494,13 +532,25 @@ class FilmViewfinder(context: Context) : GLSurfaceView(context), GLSurfaceView.R
             check(ok[0] != 0) { GLES30.glGetShaderInfoLog(shader) }
             return shader
         }
+        val vs = compile(GLES30.GL_VERTEX_SHADER, vertex)
+        val fs = compile(GLES30.GL_FRAGMENT_SHADER, fragment)
         val program = GLES30.glCreateProgram()
-        GLES30.glAttachShader(program, compile(GLES30.GL_VERTEX_SHADER, vertex))
-        GLES30.glAttachShader(program, compile(GLES30.GL_FRAGMENT_SHADER, fragment))
+        GLES30.glAttachShader(program, vs)
+        GLES30.glAttachShader(program, fs)
         GLES30.glLinkProgram(program)
+        GLES30.glDeleteShader(vs)
+        GLES30.glDeleteShader(fs)
         val ok = IntArray(1)
         GLES30.glGetProgramiv(program, GLES30.GL_LINK_STATUS, ok, 0)
         check(ok[0] != 0) { GLES30.glGetProgramInfoLog(program) }
         return program
+    }
+
+    override fun onDetachedFromWindow() {
+        queueEvent {
+            directSurface?.release(); directSurface = null
+            surfaceTexture?.release(); surfaceTexture = null
+        }
+        super.onDetachedFromWindow()
     }
 }

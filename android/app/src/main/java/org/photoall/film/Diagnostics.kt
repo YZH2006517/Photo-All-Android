@@ -22,7 +22,6 @@ object Diagnostics {
         val store = SettingsStore(context)
         append("\n—— 拍摄设置 ——\n")
         append("RAW ").append(onOff(store.flag(Settings.RAW)))
-            .append(" · HDR ").append(onOff(store.flag(Settings.HDR)))
             .append(" · 闪光 ").append(Settings.flashModes.getOrElse(store[Settings.FLASH].toInt()) { "?" })
             .append(" · 保存 RAW ").append(onOff(store.flag(Settings.KEEP_RAW)))
             .append(" · 冲洗长边 ").append(store.longEdge).append('\n')
@@ -44,6 +43,8 @@ object Diagnostics {
             for (p in physical) if (p !in seen) { append(camera(manager, p, physical = true)); seen += p }
         }
         if (ids.isEmpty()) append("（读不到相机列表）\n")
+        append("\n—— 隐藏镜头探测（Camera2 按编号逐个询问）——\n")
+        append(org.photoall.film.camera.LensProbe.notes(context)).append('\n')
 
         val events = CrashReport.recentEvents()
         append("\n—— 最近的提示 ——\n")

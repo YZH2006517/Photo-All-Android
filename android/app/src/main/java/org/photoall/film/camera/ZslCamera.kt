@@ -135,6 +135,7 @@ class ZslCamera(
 
     @SuppressLint("MissingPermission")
     fun open(viewfinder: Surface) {
+        if (closed) return
         preview = viewfinder
         // The ring, the frames of a burst being written out and a few for the camera.
         rawReader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, if (onDemand) 3 else 2 * keep + 4).apply {
@@ -261,21 +262,24 @@ class ZslCamera(
             results[ts] = result
             if (Build.VERSION.SDK_INT >= 29) result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.let { activePhysical = it }
             while (results.size > 3 * keep) results.remove(results.keys.first())
-            if (request.tag == STILL_TAG) stillResult = ts
-            if (request.tag == LONG_TAG) longWanted = ts
+            if (request.tag == stillTag && stillTag != null) { stillResult = ts; stillCaptureResult = result }
+            if (request.tag == longTag && longTag != null) longWanted = ts
             takeLong()
             takeStill()
             watchFocus(result)
         }
         override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
-            if (request.tag == LONG_TAG) longWanted = 0 // give up on it
-            if (request.tag == STILL_TAG) {
+            if (request.tag == longTag && longTag != null) {
+                longWanted = 0
+                if (pending != null) finish(null)
+            }
+            if (request.tag == stillTag && stillTag != null) {
                 Log.w(TAG, "still RAW failed: reason ${failure.reason}")
                 stillFailed("拍摄请求失败（原因 ${failure.reason}）")
             }
         }
         override fun onCaptureStarted(s: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long) {
-            if (request.tag == STILL_TAG) stillStarted?.invoke()
+            if (request.tag == stillTag && stillTag != null) stillStarted?.invoke()
         }
     }
 
@@ -335,8 +339,8 @@ class ZslCamera(
                 // The repeating request keeps AUTO (no trigger) until the scan settles.
                 val r = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                 r.addTarget(preview!!)
-                r.addTarget(yuvReader!!.surface)
-                r.addTarget(rawReader!!.surface)
+                if (metering) r.addTarget(yuvReader!!.surface)
+                if (!onDemand) r.addTarget(rawReader!!.surface)
                 settings(r)
                 r.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                 s.setRepeatingRequest(r.build(), resultCallback, handler)
@@ -413,6 +417,12 @@ class ZslCamera(
     @Volatile var stillError: String? = null
     private var stillImage: Image? = null
     private var stillResult = -1L
+    private var stillTag: Any? = null
+    private var longTag: Any? = null
+
+    // Keep the still request's TotalCaptureResult directly so incoming repeating preview frames
+    // cannot evict it from [results] before the slower RAW DMA buffer arrives on Oplus/MTK HALs.
+    private var stillCaptureResult: TotalCaptureResult? = null
 
     // Handler thread: the still's frame and its result both in: the shot.
     private fun takeStill() {
@@ -420,9 +430,10 @@ class ZslCamera(
         val image = stillImage ?: return
         // on demand the RAW stream is fed by the still request alone: its result is this
         // frame's even where the timestamps differ (a HAL that stamps them apart)
-        val result = results[image.timestamp] ?: results[stillResult] ?: return
+        val result = results[image.timestamp] ?: results[stillResult] ?: stillCaptureResult ?: return
         results[image.timestamp] = result
         stillImage = null
+        stillCaptureResult = null
         pendingFrames = listOf(image)
         finish(null)
     }
@@ -436,6 +447,7 @@ class ZslCamera(
         stillError = why
         stillTimedOut = timeout
         stillImage?.close(); stillImage = null
+        stillCaptureResult = null
         done(null)
     }
 
@@ -451,16 +463,24 @@ class ZslCamera(
             stillError = null
             stillTimedOut = false
             stillResult = -1L
+            stillCaptureResult = null
             stillImage?.close(); stillImage = null
+            val tag = Any()
+            stillTag = tag
             try {
                 val b = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
                 b.addTarget(preview!!)
                 b.addTarget(rawReader!!.surface)
                 settings(b)
-                b.setTag(STILL_TAG)
+                b.setTag(tag)
                 s.capture(b.build(), resultCallback, handler)
                 val ms = (exposure.live?.timeNs ?: 50_000_000L) / 1_000_000
-                handler.postDelayed({ if (pending === done) stillFailed("相机 ${5000 + 3 * ms} ms 内没有交回 RAW", timeout = true) }, 5000 + 3 * ms)
+                handler.postDelayed({
+                    if (pending === done) stillFailed(
+                        "相机 ${5000 + 3 * ms} ms 内没有交回 RAW（图像=${stillImage != null}，元数据=${stillCaptureResult != null}）",
+                        timeout = true
+                    )
+                }, 5000 + 3 * ms)
             } catch (e: Exception) {
                 Log.w(TAG, "still RAW", e)
                 stillFailed("拍摄请求被拒绝：${e.message}")
@@ -481,6 +501,8 @@ class ZslCamera(
             if (long == null) return@post finish(null)
             longWanted = -1
             longFrame = null
+            val lTag = Any()
+            longTag = lTag
             val camera = device
             val s = session
             if (camera == null || s == null) return@post finish(null)
@@ -493,10 +515,10 @@ class ZslCamera(
                 b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, long.timeNs)
                 b.set(CaptureRequest.SENSOR_SENSITIVITY, long.iso)
                 b.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(long.timeNs, 33_333_333L))
-                b.setTag(LONG_TAG)
+                b.setTag(lTag)
                 s.capture(b.build(), resultCallback, handler)
                 // Give up on the long frame after a while: the burst still merges.
-                handler.postDelayed({ if (pending != null) { longWanted = 0; finish(null) } },
+                handler.postDelayed({ if (pending === done && longTag === lTag) { longWanted = 0; finish(null) } },
                     600 + 3 * long.timeNs / 1_000_000)
             } catch (e: Exception) {
                 Log.w(TAG, "long frame", e)
@@ -532,35 +554,49 @@ class ZslCamera(
         pendingTaken = null
         val orientation = pendingOrientation
         val exposures = FloatArray(frames.size)
-        val jobs = frames.mapIndexed { i, f ->
-            val result = results[f.timestamp] ?: reference
-            val time = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
-            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
-            exposures[i] = (time.toDouble() * iso).toFloat() // the RAW sees no post-RAW boost
-            writers.submit<NativeDng?> {
-                val out = NativeDng(rawSize.width.toLong() * rawSize.height * 2 + 512 * 1024)
-                try {
-                    DngCreator(characteristics, result).use { creator ->
-                        creator.setOrientation(exifOrientation(orientation))
-                        creator.writeImage(out, f)
+        if (closed || writers.isShutdown) {
+            frames.forEach { runCatching { it.close() } }
+            return done(null)
+        }
+        val jobs = try {
+            frames.mapIndexed { i, f ->
+                val result = results[f.timestamp] ?: reference
+                val time = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+                exposures[i] = (time.toDouble() * iso).toFloat() // the RAW sees no post-RAW boost
+                writers.submit<NativeDng?> {
+                    val out = NativeDng(rawSize.width.toLong() * rawSize.height * 2 + 512 * 1024)
+                    try {
+                        DngCreator(characteristics, result).use { creator ->
+                            creator.setOrientation(exifOrientation(orientation))
+                            creator.writeImage(out, f)
+                        }
+                        out.flush()
+                        out
+                    } catch (e: Exception) {
+                        Log.e(TAG, "DNG $i", e)
+                        out.release()
+                        null
+                    } finally {
+                        f.close() // back to the camera at once
                     }
-                    out.flush()
-                    out
-                } catch (e: Exception) {
-                    Log.e(TAG, "DNG $i", e)
-                    out.release()
-                    null
-                } finally {
-                    f.close() // back to the camera at once
                 }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            frames.forEach { runCatching { it.close() } }
+            return done(null)
         }
-        writers.execute {
-            val dngs = jobs.map { runCatching { it.get() }.getOrNull() }
-            if (dngs.any { it == null }) {
-                dngs.forEach { it?.release() }
-                done(null)
-            } else done(Shot(dngs.filterNotNull(), exposures, reference, long != null))
+        try {
+            writers.execute {
+                val dngs = jobs.map { runCatching { it.get() }.getOrNull() }
+                if (dngs.any { it == null }) {
+                    dngs.forEach { it?.release() }
+                    done(null)
+                } else done(Shot(dngs.filterNotNull(), exposures, reference, long != null))
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            jobs.forEach { runCatching { it.get()?.release() } }
+            done(null)
         }
     }
 
@@ -588,6 +624,17 @@ class ZslCamera(
         closed = true
         exposure.onSettings = null
         handler.post {
+            // Abort any in-flight still/burst cleanly so callers release shutter lock & developing count.
+            val aborted = pending
+            pending = null
+            pendingTaken = null
+            stillTag = null
+            longTag = null
+            if (aborted != null) {
+                stillError = "拍摄已中断"
+                stillTimedOut = false
+                runCatching { aborted(null) }
+            }
             try { session?.close() } catch (_: Exception) {}
             device?.close()
             session = null
@@ -595,11 +642,16 @@ class ZslCamera(
             ring.forEach { runCatching { it.close() } }
             ring.clear()
             pendingFrames.forEach { runCatching { it.close() } }
-            longFrame?.close()
-            rawReader?.close()
-            yuvReader?.close()
-            results.clear()
+            pendingFrames = emptyList()
+            stillImage?.let { runCatching { it.close() } }; stillImage = null
+            stillCaptureResult = null
+            longFrame?.let { runCatching { it.close() } }; longFrame = null
+            // Wait briefly for in-flight DngCreator writes before closing rawReader's native buffers.
             writers.shutdown()
+            runCatching { writers.awaitTermination(800, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            rawReader?.close(); rawReader = null
+            yuvReader?.close(); yuvReader = null
+            results.clear()
             done.countDown()
             then?.let { runCatching(it) }
             thread.quitSafely()

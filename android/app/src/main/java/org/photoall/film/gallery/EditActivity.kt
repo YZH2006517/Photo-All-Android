@@ -60,6 +60,8 @@ class EditActivity : Activity() {
     enum class Adjust(val label: String, val min: Float = -100f) {
         EXPOSURE("曝光"), CONTRAST("对比度"), HIGHLIGHTS("高光"), SHADOWS("阴影"), WHITES("白色"), BLACKS("黑色"),
         SATURATION("饱和度"), VIBRANCE("自然饱和度"), WARMTH("色温"), TINT("色调"), FADE("褪色", 0f), VIGNETTE("暗角"),
+        /** 调参台's diffusion filter (柔光): the kind chosen there, Pro-Mist if none. */
+        GLOW("柔光", 0f),
     }
 
     /** Crop shapes: width over height (null: free; 0: the photo's own). */
@@ -103,6 +105,10 @@ class EditActivity : Activity() {
     private val aspectChips = mutableListOf<TextView>()
     private val tabs = mutableListOf<TextView>()
     private var selected = Adjust.EXPOSURE
+    /** 柔光's filter (1..4, as 调参台's 扩散滤镜): 调参台's own at first, Pro-Mist if it has none. */
+    @Volatile private var glowFilter = 1
+    private val glowChips = mutableListOf<TextView>()
+    private lateinit var glowRow: View
     /** The tool on show: [TOOLS] in order; the last is 裁切. */
     private var mode = 0
     private val cropMode get() = mode == TOOLS.lastIndex
@@ -126,6 +132,7 @@ class EditActivity : Activity() {
         Style.apply(this)
         super.onCreate(savedInstanceState)
         store = SettingsStore(this)
+        glowFilter = store["stage diffusion"].toInt().takeIf { it in 1..4 } ?: 1
         haptics = Haptics(window.decorView) { store[Settings.HAPTICS].toInt() }
 
         editor = EditView(this)
@@ -146,7 +153,7 @@ class EditActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(6), 0, dp(6), 0)
                 background = Style.surface(this@EditActivity, fill = Style.SURFACE, radiusDp = 22f)
-                addView(capsule("还原", Style.TEXT_2, false) { resetAll() })
+                addView(capsule("还原", quiet, false) { resetAll() })
                 addView(View(this@EditActivity).apply { setBackgroundColor(Style.HAIRLINE) }, LinearLayout.LayoutParams(dp(1), dp(18)))
                 addView(capsule("存储", Style.ACCENT, true) { save() })
             }, FrameLayout.LayoutParams(-2, dp(44), Gravity.END or Gravity.CENTER_VERTICAL).apply { marginEnd = dp(16) })
@@ -168,9 +175,35 @@ class EditActivity : Activity() {
                 chip.setOnClickListener { choose(a) }
             }, LinearLayout.LayoutParams(dp(66), dp(78)))
         }
+        // 柔光: which filter (shown while 柔光 is chosen)
+        glowRow = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            visibility = View.GONE
+            addView(LinearLayout(this@EditActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), 0, dp(16), 0)
+                for (k in 1..4) addView(TextView(this@EditActivity).apply {
+                    text = org.photoall.film.engine.Finish.presets[k]!!.name
+                    textSize = 13f
+                    Style.compact(this, 13f)
+                    setPadding(dp(14), 0, dp(14), 0)
+                    gravity = Gravity.CENTER
+                    Style.pressable(this)
+                    setOnClickListener {
+                        if (glowFilter == k) return@setOnClickListener
+                        glowFilter = k; paintGlowChips(); haptics.play(Haptics.Event.SEGMENT)
+                        if (values[Adjust.GLOW.ordinal] > 0f) regrade()
+                    }
+                    glowChips += this
+                }, LinearLayout.LayoutParams(-2, dp(34)).apply { marginEnd = dp(6) })
+            })
+        }
+        paintGlowChips()
         adjustPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(slider, LinearLayout.LayoutParams(-1, dp(66)))
+            addView(glowRow, LinearLayout.LayoutParams(-1, dp(42)))
             addView(HorizontalScrollView(this@EditActivity).apply {
                 isHorizontalScrollBarEnabled = false
                 overScrollMode = View.OVER_SCROLL_NEVER
@@ -196,22 +229,27 @@ class EditActivity : Activity() {
             addView(roundTool(Icon.Kind.MIRROR, "镜像") { mirror() }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(8) })
             addView(View(this@EditActivity).apply { setBackgroundColor(Style.HAIRLINE) },
                 LinearLayout.LayoutParams(dp(1), dp(24)).apply { marginStart = dp(12); marginEnd = dp(4) })
-            addView(HorizontalScrollView(this@EditActivity).apply {
-                isHorizontalScrollBarEnabled = false
-                overScrollMode = View.OVER_SCROLL_NEVER
-                isHorizontalFadingEdgeEnabled = true; setFadingEdgeLength(dp(20))
-                addView(LinearLayout(this@EditActivity).apply {
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(4), 0, dp(8), 0)
-                    for (a in aspects) addView(TextView(this@EditActivity).apply {
-                        text = a.label; textSize = 13f
-                        Style.compact(this, 13f)
-                        Style.numeric(this)
-                        setOnClickListener { chooseAspect(a) }
-                        Style.pressable(this)
-                        aspectChips += this
-                    }, LinearLayout.LayoutParams(-2, dp(34)).apply { marginEnd = dp(6) })
-                })
+            // in a frame of its own: the glass keys beside it leave this row unclipped (their
+            // holder lets them swell), and a scroller whose parent does not clip spills its
+            // chips out past its left edge over the keys; the frame clips it
+            addView(FrameLayout(this@EditActivity).apply {
+                addView(HorizontalScrollView(this@EditActivity).apply {
+                    isHorizontalScrollBarEnabled = false
+                    overScrollMode = View.OVER_SCROLL_NEVER
+                    isHorizontalFadingEdgeEnabled = true; setFadingEdgeLength(dp(20))
+                    addView(LinearLayout(this@EditActivity).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(4), 0, dp(8), 0)
+                        for (a in aspects) addView(TextView(this@EditActivity).apply {
+                            text = a.label; textSize = 13f
+                            Style.compact(this, 13f)
+                            Style.numeric(this)
+                            setOnClickListener { chooseAspect(a) }
+                            Style.pressable(this)
+                            aspectChips += this
+                        }, LinearLayout.LayoutParams(-2, dp(34)).apply { marginEnd = dp(6) })
+                    })
+                }, FrameLayout.LayoutParams(-1, -1))
             }, LinearLayout.LayoutParams(0, dp(48), 1f))
         }
         cropPanel = LinearLayout(this).apply {
@@ -220,15 +258,19 @@ class EditActivity : Activity() {
             addView(turnRow, LinearLayout.LayoutParams(-1, dp(82)))
         }
 
+        val filterPanel = filterPanel()
         val curvePanel = curvePanel()
         val mixPanel = mixPanel()
         val gradePanel = gradePanel()
-        panels += listOf(adjustPanel, curvePanel, mixPanel, gradePanel, cropPanel)
+        val texturePanel = texturePanel()
+        panels += listOf(adjustPanel, filterPanel, curvePanel, mixPanel, gradePanel, texturePanel, cropPanel)
         for (p in panels) if (p !== adjustPanel) p.visibility = View.GONE
 
         val tabBar = LinearLayout(this).apply {
             gravity = Gravity.CENTER
             setPadding(dp(8), 0, dp(8), 0)
+            // 经典: a capsule of liquid glass floating over the ground
+            if (Style.glass) background = Style.surface(this@EditActivity, fill = Style.SURFACE, radiusDp = 18f)
             for ((i, label) in TOOLS.withIndex()) addView(TextView(this@EditActivity).apply {
                 text = label; textSize = 14f; gravity = Gravity.CENTER
                 setOnClickListener { setMode(i) }
@@ -243,8 +285,12 @@ class EditActivity : Activity() {
             addView(FrameLayout(this@EditActivity).apply {
                 for (p in panels) addView(p, FrameLayout.LayoutParams(-1, -2))
             }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
-            addView(Style.hairline(this@EditActivity), LinearLayout.LayoutParams(-1, maxOf(1, dp(1) / 2)))
-            addView(tabBar, LinearLayout.LayoutParams(-1, dp(52)))
+            if (Style.glass) addView(tabBar, LinearLayout.LayoutParams(-1, dp(50)).apply {
+                leftMargin = dp(14); rightMargin = dp(14); topMargin = dp(4); bottomMargin = dp(6)
+            }) else {
+                addView(Style.hairline(this@EditActivity), LinearLayout.LayoutParams(-1, maxOf(1, dp(1) / 2)))
+                addView(tabBar, LinearLayout.LayoutParams(-1, dp(52)))
+            }
         }
         setContentView(FrameLayout(this).apply {
             setBackgroundColor(Style.BG)
@@ -258,6 +304,9 @@ class EditActivity : Activity() {
         choose(Adjust.EXPOSURE)
         paintTabs()
         paintAspects()
+        // the chips in a sideways row keep our own drawn glass: the library's, dragged with the
+        // row, stretched after the finger and spilled out past the row's left edge (经典)
+        keepRowsDrawn(window.decorView)
 
         worker.later {
             val b = decode(1600)?.let { srgb(it) }
@@ -267,6 +316,10 @@ class EditActivity : Activity() {
             runOnUiThread {
                 if (b == null) { Toast.makeText(this, "读不出这张照片", Toast.LENGTH_SHORT).show(); finish(); return@runOnUiThread }
                 base = b; basePx = px
+                filterThumbs.clear(); showFilterGroup(filterGroup)
+                textureThumbs.clear(); showTextureGroup(textureGroup)
+                // 经典: the ground in this photo's colours
+                (window.decorView.findViewById<android.view.ViewGroup>(android.R.id.content).getChildAt(0))?.let { Style.photoGround(this, it, b) }
                 curveView.histogram = hist
                 editor.shown = b
                 editor.invalidate()
@@ -274,9 +327,25 @@ class EditActivity : Activity() {
         }
     }
 
+    /** Each sideways row under [v]: its glass ours (never wrapped), drawn again as it scrolls. */
+    private fun keepRowsDrawn(v: View) {
+        if (v is HorizontalScrollView) {
+            org.photoall.film.ui.LiquidKeys.keepDrawn(v)
+            v.setOnScrollChangeListener { row, _, _, _, _ -> redrawGlass(row) }
+        }
+        if (v is ViewGroup) for (i in 0 until v.childCount) keepRowsDrawn(v.getChildAt(i))
+    }
+
+    private fun redrawGlass(v: View) {
+        if (v.background is Style.Glass) v.invalidate()
+        if (v is ViewGroup) for (i in 0 until v.childCount) redrawGlass(v.getChildAt(i))
+    }
+
     override fun onDestroy() {
         worker.shutdownNow()
         grader.shutdownNow()
+        thumbWorker.execute { filmEngine?.close(); filmEngine = null }
+        thumbWorker.shutdown()
         super.onDestroy()
     }
 
@@ -290,6 +359,7 @@ class EditActivity : Activity() {
 
     private fun choose(a: Adjust) {
         selected = a
+        glowRow.visibility = if (a == Adjust.GLOW) View.VISIBLE else View.GONE
         slider.min = a.min; slider.max = 100f
         slider.setValueQuiet(values[a.ordinal])
         chips.forEach { it.invalidate() }
@@ -308,6 +378,371 @@ class EditActivity : Activity() {
         straighten.setValueQuiet(angle)
         if (wasCrop != cropMode) editor.animateMode(cropMode)
         paintTabs()
+    }
+
+    // ---- 滤镜 ---------------------------------------------------------------------------------------
+
+    private val thumbWorker = Executors.newSingleThreadExecutor()
+    private val filterThumbs = HashMap<Int, Bitmap>()
+    private var thumbBase: IntArray? = null
+    private var thumbSide = 0
+    private lateinit var filterSlider: TickSlider
+    private lateinit var filterGroups: LinearLayout
+    private lateinit var filterRow: LinearLayout
+    private lateinit var filterScroll: HorizontalScrollView
+    private val groupChips = mutableListOf<TextView>()
+    private var filterGroup = ""
+    private var groupNames = listOf<String>()
+    /** The LUT keys in the row on show, by index. */
+    private val filterKeys = HashMap<Int, View>()
+
+    /**
+     * 滤镜: every LUT of the library (the camera's, 收藏 first), by family; each shown on this
+     * photo; its strength on the ruler above. Goes on before 调整 and the rest.
+     */
+    private fun filterPanel(): View {
+        org.photoall.film.settings.LutLibrary.load(this)
+        filterSlider = TickSlider(this).apply {
+            min = 0f; max = 100f
+            format = { v -> "强度 ${v.roundToInt()}" }
+            setValueQuiet(look.lutAmount)
+            onChange = { v -> look.lutAmount = v; if (look.lut != 0) regrade() }
+            onTick = { stop -> haptics.play(if (stop) Haptics.Event.SEGMENT else Haptics.Event.TICK) }
+        }
+        val lib = org.photoall.film.settings.LutLibrary
+        val all = (1 until lib.count).toList()
+        val favourites = all.filter { lib.isFavourite(this, it) }
+        presetList = org.photoall.film.settings.Presets.list(this).filter { pr ->
+            pr.parts.any { it == org.photoall.film.settings.Presets.Part.FILM || it == org.photoall.film.settings.Presets.Part.PAPER ||
+                it == org.photoall.film.settings.Presets.Part.LUT || it == org.photoall.film.settings.Presets.Part.DEVELOP }
+        }
+        groupNames = (if (presetList.isNotEmpty()) listOf(PRESETS) else emptyList()) +
+            (if (favourites.isNotEmpty()) listOf(lib.FAVOURITES) else emptyList()) + all.map { lib.group(it) }.distinct()
+        filterGroups = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), 0, dp(16), 0)
+            for (g in groupNames) addView(TextView(this@EditActivity).apply {
+                text = g; textSize = 13f
+                Style.compact(this, 13f)
+                setPadding(dp(14), 0, dp(14), 0); gravity = Gravity.CENTER
+                Style.pressable(this)
+                setOnClickListener { if (filterGroup != g) { tick(); showFilterGroup(g) } }
+                groupChips += this
+            }, LinearLayout.LayoutParams(-2, dp(32)).apply { marginEnd = dp(6) })
+        }
+        filterRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), 0, dp(12), 0) }
+        filterScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false; overScrollMode = View.OVER_SCROLL_NEVER
+            isHorizontalFadingEdgeEnabled = true; setFadingEdgeLength(dp(20))
+            addView(filterRow)
+        }
+        filterGroup = groupNames.firstOrNull() ?: ""
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(filterSlider, LinearLayout.LayoutParams(-1, dp(56)))
+            addView(HorizontalScrollView(this@EditActivity).apply {
+                isHorizontalScrollBarEnabled = false; overScrollMode = View.OVER_SCROLL_NEVER
+                isHorizontalFadingEdgeEnabled = true; setFadingEdgeLength(dp(20))
+                addView(filterGroups)
+            }, LinearLayout.LayoutParams(-1, dp(40)))
+            addView(filterScroll, LinearLayout.LayoutParams(-1, dp(96)))
+        }
+    }
+
+    /** The LUTs of family [g] in the row: 原图 first, each over this photo (made as they are needed). */
+    private fun showFilterGroup(g: String) {
+        if (!::filterRow.isInitialized) return
+        filterGroup = g
+        val lib = org.photoall.film.settings.LutLibrary
+        for ((i, t) in groupChips.withIndex()) {
+            val on = groupNames[i] == g
+            t.setTextColor(if (on) Style.ON_ACCENT else quiet)
+            t.typeface = if (on) Style.medium else Style.regular
+            t.background = chipGround(on)
+            t.requestLayout()
+        }
+        val list = listOf(0) + if (g == PRESETS) presetList.indices.map { -1 - it }
+            else (1 until lib.count).filter { if (g == lib.FAVOURITES) lib.isFavourite(this, it) else lib.group(it) == g }
+        filterRow.removeAllViews(); filterKeys.clear()
+        for (idx in list) {
+            val key = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+                val pic = ImageView(this@EditActivity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    clipToOutline = true
+                    outlineProvider = object : android.view.ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: android.graphics.Outline) =
+                            outline.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat())
+                    }
+                    setBackgroundColor(Style.SURFACE)
+                }
+                addView(pic, LinearLayout.LayoutParams(dp(60), dp(60)))
+                addView(TextView(this@EditActivity).apply {
+                    text = if (idx == 0) "原图" else if (idx < 0) presetList[-1 - idx].name else lib.name(idx)
+                    textSize = 11f; setTextColor(quiet); gravity = Gravity.CENTER
+                    maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(dp(68), -2).apply { topMargin = dp(4) })
+                Style.pressable(this)
+                setOnClickListener { pickFilter(idx) }
+                thumbFor(idx, pic)
+            }
+            filterKeys[idx] = key
+            filterRow.addView(key, LinearLayout.LayoutParams(dp(72), -2).apply { marginEnd = dp(4) })
+        }
+        paintFilterKeys()
+        filterScroll.scrollTo(0, 0)
+    }
+
+    /** [idx]'s little picture: this photo, small, through it. */
+    private fun thumbFor(idx: Int, into: ImageView) {
+        filterThumbs[idx]?.let { into.setImageBitmap(it); return }
+        val b = base ?: return
+        thumbWorker.later {
+            val px = thumbBase ?: run {
+                // the photo's middle, square, small
+                val side = minOf(b.width, b.height)
+                val sq = Bitmap.createBitmap(b, (b.width - side) / 2, (b.height - side) / 2, side, side)
+                val small = Bitmap.createScaledBitmap(sq, 120, 120, true)
+                thumbSide = 120
+                IntArray(120 * 120).also { small.getPixels(it, 0, 120, 0, 0, 120, 120); thumbBase = it }
+            }
+            val out = px.copyOf()
+            if (idx != 0) filterTable(idx)?.let { (t, n) -> lutOver(out, 0, out.size, t, n, 1f) }
+            val bmp = Bitmap.createBitmap(out, thumbSide, thumbSide, Bitmap.Config.ARGB_8888)
+            runOnUiThread { filterThumbs[idx] = bmp; if (filterKeys[idx]?.let { (it as ViewGroup).getChildAt(0) } === into) into.setImageBitmap(bmp) }
+        }
+    }
+
+    private fun pickFilter(idx: Int) {
+        if (look.lut == idx) return
+        tick()
+        // a preset's look is made by the film engine: off the main thread, with the thumbnails
+        thumbWorker.later {
+            val made = if (idx == 0) null else filterTable(idx)
+            runOnUiThread {
+                if (idx != 0 && made == null) {
+                    Toast.makeText(this, if (idx < 0) "这个预设的效果没能生成（胶片引擎不可用）" else "这个 LUT 读不出来", Toast.LENGTH_SHORT).show()
+                    return@runOnUiThread
+                }
+                look.lut = idx
+                look.lutTable = made?.first
+                look.lutSize = made?.second ?: 33
+                if (idx != 0 && look.lutAmount <= 0f) { look.lutAmount = 100f; filterSlider.setValueQuiet(100f) }
+                paintFilterKeys()
+                regrade()
+            }
+        }
+    }
+
+    // ---- 质感: 录像带 and 套色印刷, the whole look over the edit ------------------------------------
+
+    private lateinit var textureSlider: TickSlider
+    private lateinit var textureRow: LinearLayout
+    private lateinit var textureScroll: HorizontalScrollView
+    private val textureGroupChips = mutableListOf<TextView>()
+    private val textureKeys = HashMap<String, View>()
+    private val textureThumbs = HashMap<String, Bitmap>()
+    private var textureGroup = ""
+    private val textureGroups get() = org.photoall.film.engine.Analog.looks.map { it.group }.distinct()
+
+    /**
+     * 质感: a tape (录像带) or a print (套色印刷) over the whole edit, each shown on this photo;
+     * its strength on the ruler; 换一卷 for another draw of its noise and misregistration.
+     */
+    private fun texturePanel(): View {
+        textureSlider = TickSlider(this).apply {
+            min = 0f; max = 100f
+            format = { v -> "强度 ${v.roundToInt()}" }
+            setValueQuiet(look.analogAmount)
+            onChange = { v -> look.analogAmount = v; if (look.analog != null) regrade() }
+            onTick = { stop -> haptics.play(if (stop) Haptics.Event.SEGMENT else Haptics.Event.TICK) }
+        }
+        look.analogSeed = kotlin.random.Random.nextInt()
+        val groups = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), 0, dp(16), 0)
+            for (g in textureGroups) addView(TextView(this@EditActivity).apply {
+                text = g; textSize = 13f
+                Style.compact(this, 13f)
+                setPadding(dp(14), 0, dp(14), 0); gravity = Gravity.CENTER
+                Style.pressable(this)
+                setOnClickListener { if (textureGroup != g) { tick(); showTextureGroup(g) } }
+                textureGroupChips += this
+            }, LinearLayout.LayoutParams(-2, dp(32)).apply { marginEnd = dp(6) })
+            addView(View(this@EditActivity), LinearLayout.LayoutParams(0, 1, 1f))
+            addView(TextView(this@EditActivity).apply {
+                text = "换一卷"; textSize = 13f
+                Style.compact(this, 13f)
+                setTextColor(quiet)
+                setPadding(dp(14), 0, dp(14), 0); gravity = Gravity.CENTER
+                background = chipGround(false)
+                Style.pressable(this)
+                setOnClickListener {
+                    if (look.analog == null) return@setOnClickListener
+                    tick(); look.analogSeed = kotlin.random.Random.nextInt(); regrade()
+                }
+            }, LinearLayout.LayoutParams(-2, dp(32)))
+        }
+        textureRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), 0, dp(12), 0) }
+        textureScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false; overScrollMode = View.OVER_SCROLL_NEVER
+            isHorizontalFadingEdgeEnabled = true; setFadingEdgeLength(dp(20))
+            addView(textureRow)
+        }
+        textureGroup = textureGroups.first()
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(textureSlider, LinearLayout.LayoutParams(-1, dp(56)))
+            addView(groups, LinearLayout.LayoutParams(-1, dp(40)))
+            addView(textureScroll, LinearLayout.LayoutParams(-1, dp(96)))
+        }
+    }
+
+    /** The looks of [g] in the row: 无 first, each over this photo (made as they are needed). */
+    private fun showTextureGroup(g: String) {
+        if (!::textureRow.isInitialized) return
+        textureGroup = g
+        for ((i, t) in textureGroupChips.withIndex()) {
+            val on = textureGroups[i] == g
+            t.setTextColor(if (on) Style.ON_ACCENT else quiet)
+            t.typeface = if (on) Style.medium else Style.regular
+            t.background = chipGround(on)
+            t.requestLayout()
+        }
+        val list = listOf("") + org.photoall.film.engine.Analog.looks.filter { it.group == g }.map { it.id }
+        textureRow.removeAllViews(); textureKeys.clear()
+        for (id in list) {
+            val key = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+                val pic = ImageView(this@EditActivity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    clipToOutline = true
+                    outlineProvider = object : android.view.ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: android.graphics.Outline) =
+                            outline.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat())
+                    }
+                    setBackgroundColor(Style.SURFACE)
+                }
+                addView(pic, LinearLayout.LayoutParams(dp(60), dp(60)))
+                addView(TextView(this@EditActivity).apply {
+                    text = if (id.isEmpty()) "无" else org.photoall.film.engine.Analog.look(id)?.label ?: id
+                    textSize = 11f; setTextColor(quiet); gravity = Gravity.CENTER
+                    maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(dp(68), -2).apply { topMargin = dp(4) })
+                Style.pressable(this)
+                setOnClickListener { pickTexture(id.ifEmpty { null }) }
+                textureThumb(id, pic)
+            }
+            textureKeys[id] = key
+            textureRow.addView(key, LinearLayout.LayoutParams(dp(72), -2).apply { marginEnd = dp(4) })
+        }
+        paintTextureKeys()
+        textureScroll.scrollTo(0, 0)
+    }
+
+    /** [id]'s little picture: the middle of this photo through the look. */
+    private fun textureThumb(id: String, into: ImageView) {
+        textureThumbs[id]?.let { into.setImageBitmap(it); return }
+        val b = base ?: return
+        thumbWorker.later {
+            val side = minOf(b.width, b.height)
+            val sq = Bitmap.createBitmap(b, (b.width - side) / 2, (b.height - side) / 2, side, side)
+            val small = Bitmap.createScaledBitmap(sq, 240, 240, true)
+            val bmp = org.photoall.film.engine.Analog.look(id)?.let { a ->
+                runCatching { org.photoall.film.engine.Analog.apply(small, a, 1f, 7) }.getOrNull()
+            } ?: small
+            runOnUiThread { textureThumbs[id] = bmp; if (textureKeys[id]?.let { (it as ViewGroup).getChildAt(0) } === into) into.setImageBitmap(bmp) }
+        }
+    }
+
+    private fun pickTexture(id: String?) {
+        if (look.analog == id) return
+        tick()
+        look.analog = id
+        if (id != null && look.analogAmount <= 0f) { look.analogAmount = 100f; textureSlider.setValueQuiet(100f) }
+        paintTextureKeys()
+        regrade()
+    }
+
+    /** The chosen look's key ringed in the accent. */
+    private fun paintTextureKeys() {
+        for ((id, key) in textureKeys) {
+            val pic = (key as ViewGroup).getChildAt(0)
+            val on = id == (look.analog ?: "")
+            pic.foreground = if (on) GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat(); setStroke(dp(2), Style.ACCENT)
+            } else null
+            (key.getChildAt(1) as TextView).apply {
+                setTextColor(if (on) Style.TEXT else quiet); typeface = if (on) Style.medium else Style.regular
+            }
+        }
+    }
+
+    /** The panel as the look now is (after 还原). */
+    private fun syncTexture() {
+        if (!::textureSlider.isInitialized) return
+        textureSlider.setValueQuiet(look.analogAmount)
+        paintTextureKeys()
+    }
+
+    // ---- 滤镜 · 预设: a preset's whole look (film, paper, LUT, its develop) as one LUT ---------------
+
+    private var presetList = listOf<org.photoall.film.settings.Presets.Preset>()
+    private var filmEngine: org.photoall.film.engine.FilmEngine? = null
+    private var engineFailed = false
+    private val presetTables = HashMap<Int, ByteArray>()
+
+    /**
+     * The table (RGB8 n³, red fastest) and its n for [idx]: a library LUT (idx > 0), or a preset
+     * (idx < 0) as the film engine renders it for a finished picture, distilled into a 33³ LUT
+     * (the camera's own way for a JPEG): its film and paper, its develop, its LUT over them.
+     * The preset's values over the camera's for what it does not hold. On [thumbWorker].
+     */
+    private fun filterTable(idx: Int): Pair<ByteArray, Int>? {
+        val lib = org.photoall.film.settings.LutLibrary
+        if (idx > 0) return runCatching { lib.table(this, idx) }.getOrNull()?.let { it to lib.size }
+        presetTables[idx]?.let { return it to 33 }
+        val preset = presetList.getOrNull(-1 - idx) ?: return null
+        if (engineFailed) return null
+        val engine = filmEngine ?: runCatching { org.photoall.film.engine.FilmEngine.create(assets) }
+            .onFailure { engineFailed = true; android.util.Log.w("EditActivity", "engine", it) }.getOrNull()?.also { filmEngine = it } ?: return null
+        val values = object : org.photoall.film.settings.SettingValues {
+            override fun get(key: String) = preset.values[key] ?: store[key]
+            override fun set(key: String, value: Float) {}
+            override fun resetAll() {}
+        }
+        return runCatching {
+            val lutOn = values.flag(Settings.LUT_ON)
+            val lutIdx = values[Settings.LUT].toInt().coerceIn(0, lib.count - 1)
+            engine.setCreativeLut(if (lutOn && lutIdx > 0) lib.table(this, lutIdx) else null, lib.size,
+                values[Settings.LUT_STRENGTH].takeIf { it > 0f } ?: 1f)
+            val rgba = engine.previewLut(values.filmParams(), 33)
+            val rgb = ByteArray(33 * 33 * 33 * 3)
+            for (i in 0 until 33 * 33 * 33) { rgb[i * 3] = rgba[i * 4]; rgb[i * 3 + 1] = rgba[i * 4 + 1]; rgb[i * 3 + 2] = rgba[i * 4 + 2] }
+            presetTables[idx] = rgb
+            rgb to 33
+        }.onFailure { android.util.Log.w("EditActivity", "preset lut", it) }.getOrNull()
+    }
+
+    /** The chosen LUT's key ringed in the accent. */
+    private fun paintFilterKeys() {
+        for ((idx, key) in filterKeys) {
+            val pic = (key as ViewGroup).getChildAt(0)
+            val on = idx == look.lut
+            pic.foreground = if (on) GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat(); setStroke(dp(2), Style.ACCENT)
+            } else null
+            ((key).getChildAt(1) as TextView).apply {
+                setTextColor(if (on) Style.TEXT else quiet); typeface = if (on) Style.medium else Style.regular
+            }
+        }
+    }
+
+    /** The panel as the look now is (after 还原). */
+    private fun syncFilter() {
+        if (!::filterSlider.isInitialized) return
+        filterSlider.setValueQuiet(look.lutAmount)
+        paintFilterKeys()
     }
 
     // ---- 曲线 / 混色 / 分级 -----------------------------------------------------------------------
@@ -330,7 +765,7 @@ class EditActivity : Activity() {
             }, LinearLayout.LayoutParams(-2, dp(34)).apply { marginEnd = dp(6) })
             addView(View(this@EditActivity), LinearLayout.LayoutParams(0, 1, 1f))
             addView(TextView(this@EditActivity).apply {
-                text = "重置曲线"; textSize = 13f; setTextColor(Style.TEXT_2); gravity = Gravity.CENTER
+                text = "重置曲线"; textSize = 13f; setTextColor(quiet); gravity = Gravity.CENTER
                 setPadding(dp(10), 0, dp(4), 0)
                 Style.pressable(this)
                 setOnClickListener {
@@ -342,7 +777,9 @@ class EditActivity : Activity() {
         paintChannels()
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(curveView, LinearLayout.LayoutParams(-1, dp(176)).apply { leftMargin = dp(10); rightMargin = dp(10) })
+            // 经典: the curve's box on liquid glass (the view draws no frame of its own then)
+            if (Style.glass) curveView.background = Style.surface(this@EditActivity, fill = Style.SURFACE, radiusDp = 12f)
+            addView(curveView, LinearLayout.LayoutParams(-1, dp(176)).apply { leftMargin = dp(16); rightMargin = dp(16) })
             addView(row, LinearLayout.LayoutParams(-1, dp(48)))
         }
     }
@@ -350,11 +787,9 @@ class EditActivity : Activity() {
     private fun paintChannels() {
         for ((i, t) in channelChips.withIndex()) {
             val on = curveView.channel == i
-            t.setTextColor(if (on) Style.ON_ACCENT else Style.TEXT_2)
-            t.background = GradientDrawable().apply {
-                cornerRadius = dp(17).toFloat()
-                if (on) setColor(Style.ACCENT) else { setColor(Style.SURFACE); setStroke(maxOf(1, dp(1) / 2), Style.HAIRLINE) }
-            }
+            t.setTextColor(if (on) Style.ON_ACCENT else quiet)
+            t.background = chipGround(on)
+            t.requestLayout() // 经典: the glass round it takes its new tint
             // a bent channel says so
             t.text = listOf("RGB", "红", "绿", "蓝")[i] + if (look.curveEdited(i)) " •" else ""
         }
@@ -405,7 +840,7 @@ class EditActivity : Activity() {
                     onChange = { paintWheels(); regrade() }, onTick = { tick() }).also { wheelViews += it },
                     LinearLayout.LayoutParams(dp(96), dp(96)))
                 addView(TextView(this@EditActivity).apply {
-                    textSize = 11f; gravity = Gravity.CENTER; setTextColor(Style.TEXT_2)
+                    textSize = 11f; gravity = Gravity.CENTER; setTextColor(quiet)
                     Style.numeric(this)
                     tag = name
                     setOnClickListener { chooseZone(z) }
@@ -450,7 +885,7 @@ class EditActivity : Activity() {
             t.text = listOfNotNull(Look.ZONES[z],
                 if (amount > 0) "${look.wheels[z * 3].roundToInt()}° $amount" else null,
                 if (lum != 0) (if (lum > 0) "+$lum" else "$lum") else null).joinToString(" · ")
-            t.setTextColor(if (z == zone) Style.TEXT else Style.TEXT_2)
+            t.setTextColor(if (z == zone) Style.TEXT else quiet)
             t.typeface = if (z == zone) Style.medium else Style.regular
         }
     }
@@ -463,23 +898,54 @@ class EditActivity : Activity() {
         chooseZone(zone, quiet = true)
     }
 
+    /**
+     * A chip's ground: the accent when chosen, else a hairline ring. 经典: liquid glass (QWEA0's,
+     * see LiquidKeys), tinted with the accent when chosen.
+     */
+    private fun chipGround(on: Boolean): android.graphics.drawable.Drawable =
+        if (Style.glass) Style.Glass(resources.displayMetrics.density,
+            if (on) (Style.ACCENT and 0x00ffffff) or 0xd9000000.toInt() else 0x14ffffff, dp(17).toFloat())
+        else GradientDrawable().apply {
+            cornerRadius = dp(17).toFloat()
+            if (on) setColor(Style.ACCENT) else { setColor(Style.SURFACE); setStroke(maxOf(1, dp(1) / 2), Style.HAIRLINE) }
+        }
+
+    private fun paintGlowChips() {
+        for ((i, t) in glowChips.withIndex()) {
+            val on = i + 1 == glowFilter
+            t.setTextColor(if (on) Style.ON_ACCENT else quiet)
+            t.typeface = if (on) Style.medium else Style.regular
+            t.background = chipGround(on)
+            t.requestLayout()
+        }
+    }
+
+    /** 柔光's filter now, with 调参台's size and warmth. */
+    private fun glowNow() = GlowKind(glowFilter, store["stage diff size"], store["stage diff warm"])
+
     private fun paintTabs() {
         for ((i, t) in tabs.withIndex()) {
             val on = i == mode
-            t.setTextColor(if (on) Style.TEXT else Style.TEXT_2)
             t.typeface = if (on) Style.medium else Style.regular
-            t.background = if (on) UnderDot(Style.ACCENT, dp(3).toFloat(), dp(9).toFloat()) else null
+            if (Style.glass) {
+                // 经典: the chosen tool on a pill of the accent inside the glass capsule
+                t.setTextColor(if (on) Style.ON_ACCENT else Style.TEXT)
+                t.background = if (on) android.graphics.drawable.InsetDrawable(GradientDrawable().apply {
+                    cornerRadius = dp(18).toFloat(); setColor(Style.ACCENT)
+                }, dp(3), dp(7), dp(3), dp(7)) else null
+            } else {
+                t.setTextColor(if (on) Style.TEXT else quiet)
+                t.background = if (on) UnderDot(Style.ACCENT, dp(3).toFloat(), dp(9).toFloat()) else null
+            }
         }
     }
 
     private fun paintAspects() {
         for ((i, t) in aspectChips.withIndex()) {
             val on = aspects[i] === aspect
-            t.setTextColor(if (on) Style.ON_ACCENT else Style.TEXT_2)
-            t.background = GradientDrawable().apply {
-                cornerRadius = dp(17).toFloat()
-                if (on) setColor(Style.ACCENT) else { setColor(Style.SURFACE); setStroke(maxOf(1, dp(1) / 2), Style.HAIRLINE) }
-            }
+            t.setTextColor(if (on) Style.ON_ACCENT else quiet)
+            t.background = chipGround(on)
+            t.requestLayout() // 经典: the glass round it takes its new tint
         }
     }
 
@@ -534,6 +1000,8 @@ class EditActivity : Activity() {
         if (!edited()) return
         look.resetAll()
         syncColourPanels()
+        syncFilter()
+        syncTexture()
         turns = 0; flip = false; angle = 0f
         aspect = aspects[0]
         crop.set(0f, 0f, 1f, 1f)
@@ -554,7 +1022,7 @@ class EditActivity : Activity() {
             setPadding(dp(20), dp(4), dp(20), dp(18))
             addView(TextView(this@EditActivity).apply {
                 text = "这次的调整还没有存储，退出后不会保留。"
-                textSize = 13f; setTextColor(Style.TEXT_2)
+                textSize = 13f; setTextColor(quiet)
             })
             addView(LinearLayout(this@EditActivity).apply {
                 addView(sheetButton("放弃修改", Style.SURFACE_2, Style.TEXT) { sheet.dismiss(); finish() },
@@ -583,12 +1051,25 @@ class EditActivity : Activity() {
             val b = base ?: break
             val px = basePx ?: break
             val g = Grade(v)
-            if (g.identity) { handOff(b); continue }
+            val glow = v.v[Adjust.GLOW.ordinal]
+            if (g.identity && glow == 0f && !v.lutOn && !v.analogOn) { handOff(b); continue }
             val out = work?.takeIf { it.size == px.size } ?: IntArray(px.size).also { work = it }
             System.arraycopy(px, 0, out, 0, px.size)
-            g.apply(out, 0, out.size)
+            if (v.lutOn) v.applyLut(out, 0, out.size)
+            if (!g.identity) g.apply(out, 0, out.size)
+            if (glow > 0f) glowOver(org.photoall.film.engine.Finish.Of(out, b.width, b.height), glow, glowNow())
             val target = buffers[nextBuffer] ?: Bitmap.createBitmap(b.width, b.height, Bitmap.Config.ARGB_8888).also { buffers[nextBuffer] = it }
             target.setPixels(out, 0, b.width, 0, 0, b.width, b.height)
+            if (v.analogOn) {
+                // 质感 last: the tape or the print over the graded preview
+                val made = runCatching { v.applyAnalog(target) }.onFailure { android.util.Log.w("EditActivity", "analog", it) }.getOrNull()
+                if (made == null) runOnUiThread { Toast.makeText(this, "质感没能加上（内存不够），预览里先不显示", Toast.LENGTH_SHORT).show() }
+                else if (made !== target) {
+                    made.getPixels(out, 0, b.width, 0, 0, b.width, b.height)
+                    target.setPixels(out, 0, b.width, 0, 0, b.width, b.height)
+                    made.recycle()
+                }
+            }
             nextBuffer = 1 - nextBuffer
             handOff(target)
         }
@@ -621,17 +1102,20 @@ class EditActivity : Activity() {
         worker.later {
             val result = runCatching {
                 val src = decode(8192)?.let { srgb(it) } ?: error("读不出原图")
-                val out = render(src, v, t, f, a, c)
+                val out = render(src, v, t, f, a, c, glowNow())
                 src.recycle()
-                Photos.saveJpeg(this, out, newName, store[Settings.JPEG_QUALITY].roundToInt(),
+                val saved = Photos.saveJpeg(this, out, newName, store[Settings.JPEG_QUALITY].roundToInt(),
                     listOf(description, "已编辑").filter { it.isNotEmpty() }.joinToString(" · "),
                     ShotInfo.read(this, uri), private = private)
                 out.recycle()
+                saved
             }
             runOnUiThread {
                 saving?.let { (it.parent as? ViewGroup)?.removeView(it) }
                 saving = null
-                result.onSuccess {
+                result.onSuccess { saved ->
+                    // the new photo handed back (拼贴's 修图 puts it on its print)
+                    setResult(RESULT_OK, android.content.Intent().setData(saved))
                     haptics.play(Haptics.Event.DEVELOPED)
                     Toast.makeText(this, "已存为一张新照片", Toast.LENGTH_SHORT).show()
                     finish()
@@ -981,24 +1465,33 @@ class EditActivity : Activity() {
             }
         }
 
+        // the lens shows the press
+        override fun drawableStateChanged() { super.drawableStateChanged(); invalidate() }
+
         override fun onDraw(c: Canvas) {
             val on = selected == adjust
             val v = values[adjust.ordinal]
             val cx = width / 2f; val cy = 28 * d; val r = 19 * d
+            // 经典: the circle as a lens of liquid glass over the ground, its ring only when chosen
+            oval.set(cx - r, cy - r, cx + r, cy + r)
+            val lens = Style.glass && Style.Lens.draw(c, this, oval, r, d, Style.Lens.Kind.LENS, dark = true, pressed = isPressed)
             ring.strokeWidth = 1.4f * d
             ring.color = if (on) Style.TEXT else Style.TEXT_3
-            c.drawCircle(cx, cy, r, ring)
+            // 经典: the chosen one filled with the accent, its sign and number dark on it
+            val filled = Style.glass && on
+            if (filled) { p.color = Style.ACCENT; c.drawCircle(cx, cy, r - 1f * d, p) }
+            else if (!lens || on) c.drawCircle(cx, cy, r, ring)
             if (v != 0f) {
-                ring.color = Style.ACCENT; ring.strokeWidth = 2.6f * d; ring.strokeCap = Paint.Cap.ROUND
+                ring.color = if (filled) Style.ON_ACCENT else Style.ACCENT; ring.strokeWidth = 2.6f * d; ring.strokeCap = Paint.Cap.ROUND
                 oval.set(cx - r, cy - r, cx + r, cy + r)
                 c.drawArc(oval, -90f, 360f * v / 100f, false, ring)
                 ring.strokeCap = Paint.Cap.BUTT
-                p.color = if (on) Style.TEXT else Style.TEXT_2
+                p.color = if (filled) Style.ON_ACCENT else if (on) Style.TEXT else quiet
                 p.textSize = 12 * d; p.typeface = Style.medium; p.textAlign = Paint.Align.CENTER
                 p.fontFeatureSettings = "tnum"
                 c.drawText(v.roundToInt().let { if (it > 0) "+$it" else "$it" }, cx, cy + 4.2f * d, p)
-            } else glyph(c, cx, cy, if (on) Style.TEXT else Style.TEXT_2)
-            p.color = if (on) Style.TEXT else Style.TEXT_2
+            } else glyph(c, cx, cy, if (filled) Style.ON_ACCENT else if (on) Style.TEXT else quiet)
+            p.color = if (on) Style.TEXT else quiet
             p.textSize = 11 * d; p.typeface = if (on) Style.medium else Style.regular; p.textAlign = Paint.Align.CENTER
             c.drawText(adjust.label, cx, 66 * d, p)
         }
@@ -1061,6 +1554,12 @@ class EditActivity : Activity() {
                     c.drawRoundRect(oval, 2 * u, 2 * u, ring)
                     c.drawCircle(cx, cy, 3.6f * u, p)
                 }
+                Adjust.GLOW -> {
+                    // a light and its soft halo
+                    c.drawCircle(cx, cy, 3f * u, p)
+                    ring.alpha = 150; c.drawCircle(cx, cy, 5.6f * u, ring)
+                    ring.alpha = 70; c.drawCircle(cx, cy, 8.2f * u, ring)
+                }
             }
             ring.alpha = 255
         }
@@ -1072,7 +1571,9 @@ class EditActivity : Activity() {
         const val PRIVATE = "private"
         const val DESCRIPTION = "description"
         /** The tools along the bottom; 裁切 last. */
-        val TOOLS = listOf("调整", "曲线", "混色", "分级", "裁切")
+        val TOOLS = listOf("调整", "滤镜", "曲线", "混色", "分级", "质感", "裁切")
+        /** 滤镜's family of the user's presets (camera 预设, 调参台's and imported ones). */
+        const val PRESETS = "预设"
 
         /**
          * The frame (the photo after its quarter turns, fw × fh) from a w × h picture: turned,
@@ -1118,7 +1619,8 @@ class EditActivity : Activity() {
         }
 
         /** The edit at the picture's own size. */
-        fun render(src: Bitmap, look: Look, turns: Int, flip: Boolean, angle: Float, crop: RectF): Bitmap {
+        fun render(src: Bitmap, look: Look, turns: Int, flip: Boolean, angle: Float, crop: RectF,
+                   glowKind: GlowKind = GlowKind(1, 1f, 0f)): Bitmap {
             val odd = turns % 2 == 1
             val fw = if (odd) src.height else src.width
             val fh = if (odd) src.width else src.height
@@ -1130,23 +1632,37 @@ class EditActivity : Activity() {
             val c = Canvas(out)
             c.drawBitmap(src, m, Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
             val g = Grade(look)
-            if (!g.identity) {
+            if (!g.identity || look.lutOn) {
                 val rows = maxOf(1, 1_000_000 / ow)
                 val buf = IntArray(ow * rows)
                 var y = 0
                 while (y < oh) {
                     val n = min(rows, oh - y)
                     out.getPixels(buf, 0, ow, 0, y, ow, n)
-                    g.apply(buf, 0, ow * n)
+                    if (look.lutOn) look.applyLut(buf, 0, ow * n)
+                    if (!g.identity) g.apply(buf, 0, ow * n)
                     out.setPixels(buf, 0, ow, 0, y, ow, n)
                     y += n
                 }
             }
-            vignette(c, RectF(0f, 0f, ow.toFloat(), oh.toFloat()), look.v[Adjust.VIGNETTE.ordinal])
-            return out
+            look.v[Adjust.GLOW.ordinal].takeIf { it > 0f }?.let { glowOver(org.photoall.film.engine.Finish.OfBitmap(out), it, glowKind) }
+            // 质感: the tape or the print, then the vignette over it as in the preview
+            val done = look.applyAnalog(out).also { if (it !== out) out.recycle() }
+            vignette(Canvas(done), RectF(0f, 0f, ow.toFloat(), oh.toFloat()), look.v[Adjust.VIGNETTE.ordinal])
+            return done
         }
+
+        /** 调参台's diffusion filter at [value] (0..100) over [px]: its kind [kind], its size and warmth as set there. */
+        fun glowOver(px: org.photoall.film.engine.Finish.Pixels, value: Float, kind: GlowKind) =
+            org.photoall.film.engine.Finish.diffuse(px, kind.kind, value / 100f, kind.size, kind.warm)
+
+        /** A diffusion filter (1..4, as 调参台's), its size and warmth. */
+        class GlowKind(val kind: Int, val size: Float, val warm: Float)
     }
 }
+
+/** Secondary words: 经典 white on its glass (its grey read dim over a photo's colours), else the style's own. */
+private val quiet get() = if (Style.glass) Style.TEXT else Style.TEXT_2
 
 /**
  * A ruler under a fixed needle: drag it sideways to change the value, ticks pass under the
@@ -1222,7 +1738,7 @@ class TickSlider(context: Context) : View(context) {
         // the value above the needle
         p.textAlign = Paint.Align.CENTER
         p.textSize = 13 * d; p.typeface = Style.medium; p.fontFeatureSettings = "tnum"
-        p.color = if (value != 0f) Style.ACCENT else Style.TEXT_2
+        p.color = if (value != 0f) Style.ACCENT else quiet
         c.drawText(format(value), cx, 18 * d, p)
         // ticks
         val first = kotlin.math.ceil(min / step).toInt()
@@ -1235,7 +1751,7 @@ class TickSlider(context: Context) : View(context) {
             val fadeK = (1f - (abs(x - cx) / (width / 2f)).pow(2)).coerceIn(0f, 1f)
             val major = i % majorEvery == 0
             val h = if (major) 14 * d else 8 * d
-            p.color = if (major) Style.TEXT_2 else Style.TEXT_3
+            p.color = if (major) quiet else Style.TEXT_3
             p.alpha = (255 * fadeK).roundToInt()
             c.drawLine(x, base - h, x, base, p)
             if (i == 0) {

@@ -47,10 +47,16 @@ import kotlin.math.roundToInt
  * The sheet keeps its film-base colours in every theme, as photos are never tinted.
  */
 class GalleryActivity : Activity() {
-    private val loader = Executors.newFixedThreadPool(3)
-    private val cache = object : LruCache<String, Bitmap>(64 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+    private val loader = Executors.newFixedThreadPool(4) { task ->
+        Thread {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            task.run()
+        }.apply { name = "gallery-thumbs" }
     }
+    /** The keys the grid's cells show now: a decode for a cell already swiped past is skipped. */
+    private val shown = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val cache get() = sharedThumbCache
+    private var lastGlassRefresh = 0L
     private var all: List<Photos.Photo> = emptyList()      // the folder (or favourites)
     private var photos: List<Photos.Photo> = emptyList()   // after the film / folder filter
     private val selected = linkedSetOf<android.net.Uri>()
@@ -58,8 +64,29 @@ class GalleryActivity : Activity() {
     private var favoritesOnly = false
     private var film: String? = null
     private var privateOnly = false
+    private var tetherKind: String? = null
+    private var tetherAllEntries: List<org.photoall.tether.develop.Library.Entry> = emptyList()
+    private var tetherShownEntries: List<org.photoall.tether.develop.Library.Entry> = emptyList()
+    private var pendingTetherDelete: List<org.photoall.tether.develop.Library.Entry> = emptyList()
+    private val tetherMode: Boolean get() = tetherKind != null
     private lateinit var grid: GridView
     private lateinit var restoreBanner: LinearLayout
+    /** What the export queue still has to do, while it has any: opens its screen. */
+    private lateinit var queueBanner: TextView
+    private val queueChanged: () -> Unit = { syncQueue() }
+    private fun syncQueue() {
+        val q = org.photoall.film.export.ExportQueue
+        val tetherActive = org.photoall.tether.develop.DevelopQueue.pendingCount
+        val tetherFailed = org.photoall.tether.develop.DevelopQueue.failedCount
+        val left = q.left() + tetherActive
+        queueBanner.visibility = if (left > 0 || tetherFailed > 0) View.VISIBLE else View.GONE
+        queueBanner.text = when {
+            tetherActive > 0 -> "联机冲洗队列：还有 $tetherActive 张 ›"
+            tetherFailed > 0 -> "联机冲洗有 $tetherFailed 张失败，点击查看重试 ›"
+            q.running -> "后台冲洗中，还有 $left 张 ›"
+            else -> "导出已暂停，还剩 $left 张 ›"
+        }
+    }
     private lateinit var title: TextView
     private lateinit var subtitle: TextView
     private lateinit var chips: LinearLayout
@@ -94,18 +121,53 @@ class GalleryActivity : Activity() {
         }
     }
 
+    /**
+     * The default theme (light frosted): laid out as Apple's Photos. Square photos edge to edge
+     * with hairline gaps, no captions, running under a header of frosted capsules that fades
+     * into them. The other themes keep the contact sheet (sprockets, frame numbers, film names).
+     */
+    private var apple = false
+    /** The header's fade into the photos (its colour follows the ground). */
+    private var headerFade: View? = null
+    /** The photo the ground was last made from. */
+    private var groundOf: android.net.Uri? = null
+    /** The user has moved the grid: a late header height no longer puts it back to the top. */
+    private var scrolledByHand = false
+    /** Thumbnails being read: each once, however often its cell is laid out meanwhile. */
+    private val pending = HashSet<String>()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         Style.apply(this)
         super.onCreate(savedInstanceState)
+        apple = Style.glass
         val settings = org.photoall.film.settings.SettingsStore(this)
+        // opened on one kind (拼贴相机's 作品 → 拼贴): that filter chosen
+        intent.getStringExtra(EXTRA_FILM)?.let { film = it }
+        tetherKind = intent.getStringExtra(EXTRA_TETHER_KIND)
+        if (tetherMode) org.photoall.tether.TetherRuntime.ensureInit(this)
         haptics = org.photoall.film.ui.Haptics(window.decorView) { settings[org.photoall.film.settings.Settings.HAPTICS].toInt() }
         title = TextView(this).apply {
-            text = "相册"
+            text = if (tetherMode) "联机相册" else "相册"
             textSize = 16f; typeface = Style.medium; setTextColor(Style.TEXT); gravity = Gravity.CENTER
+            if (apple) { textSize = 28f; typeface = Typeface.create(Typeface.DEFAULT, 700, false); gravity = Gravity.START; includeFontPadding = false }
         }
         subtitle = TextView(this).apply {
             textSize = 10f; typeface = Typeface.MONOSPACE; setTextColor(Style.TEXT_2); gravity = Gravity.CENTER
             letterSpacing = 0.06f
+            if (apple) { textSize = 12f; typeface = Style.regular; letterSpacing = 0f; gravity = Gravity.START }
+        }
+        // over the photos (the header floats on them): a soft shadow keeps the words readable
+        if (apple) for (t in listOf(title, subtitle)) t.setShadowLayer(dp(8).toFloat(), 0f, dp(1).toFloat(), 0x99000000.toInt())
+        val openLightbox = {
+            haptics.play(org.photoall.film.ui.Haptics.Event.TICK)
+            org.photoall.film.ui.PageMotion.start(
+                this@GalleryActivity,
+                Intent(this@GalleryActivity, LightboxActivity::class.java)
+                    .putExtra(ViewerActivity.FAVORITES, favoritesOnly)
+                    .putExtra(ViewerActivity.FILM, film)
+                    .putExtra(ViewerActivity.PRIVATE, privateOnly)
+                    .apply { tetherKind?.let { putExtra(ViewerActivity.TETHER_KIND, it) } },
+            )
         }
         browseBar = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -113,21 +175,20 @@ class GalleryActivity : Activity() {
             addView(iconButton(Icon.Kind.BACK, "返回") { finish() }, LinearLayout.LayoutParams(dp(48), dp(48)))
             addView(LinearLayout(this@GalleryActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
+                gravity = if (apple) Gravity.START or Gravity.CENTER_VERTICAL else Gravity.CENTER
+                if (apple) setPadding(dp(8), 0, 0, 0)
                 addView(title)
                 addView(subtitle)
             }, LinearLayout.LayoutParams(0, -2, 1f))
             // the light table: this album's photos, roll by roll, under the same filter
-            addView(LightboxEntry(this@GalleryActivity).apply {
-                setOnClickListener {
-                    haptics.play(org.photoall.film.ui.Haptics.Event.TICK)
-                    startActivity(Intent(this@GalleryActivity, LightboxActivity::class.java)
-                        .putExtra(ViewerActivity.FAVORITES, favoritesOnly)
-                        .putExtra(ViewerActivity.FILM, film)
-                        .putExtra(ViewerActivity.PRIVATE, privateOnly))
-                }
-            }, LinearLayout.LayoutParams(dp(76), dp(34)).apply { marginEnd = dp(4) })
-            addView(textButton("选择") { selecting = true; refreshSelection() }, LinearLayout.LayoutParams(dp(56), dp(48)))
+            if (apple) {
+                addView(capsuleButton("观片台") { openLightbox() }, LinearLayout.LayoutParams(-2, dp(36)).apply { marginEnd = dp(8) })
+                addView(capsuleButton("选择") { selecting = true; refreshSelection() }, LinearLayout.LayoutParams(-2, dp(36)))
+            } else {
+                addView(LightboxEntry(this@GalleryActivity).apply { setOnClickListener { openLightbox() } },
+                    LinearLayout.LayoutParams(dp(76), dp(34)).apply { marginEnd = dp(4) })
+                addView(textButton("选择") { selecting = true; refreshSelection() }, LinearLayout.LayoutParams(dp(56), dp(48)))
+            }
         }
         selectTitle = TextView(this).apply {
             textSize = 16f; typeface = Style.medium; setTextColor(Style.ACCENT); gravity = Gravity.CENTER_VERTICAL
@@ -139,11 +200,20 @@ class GalleryActivity : Activity() {
             addView(selectTitle, LinearLayout.LayoutParams(0, dp(48), 1f))
             for ((text, action) in listOf<Pair<String, () -> Unit>>(
                 "全选" to { if (selected.size == photos.size) selected.clear() else selected += photos.map { it.uri }; refreshSelection() },
-                "分享" to { share() }, "删除" to { trash() }, "取消" to { endSelection() },
+                "拼贴" to { collage() }, "照片书" to { zine() }, "分享" to { share() }, "删除" to { trash() }, "取消" to { endSelection() },
             )) addView(textButton(text, action), LinearLayout.LayoutParams(-2, dp(48)))
             visibility = View.GONE
         }
         chips = LinearLayout(this).apply { setPadding(dp(16), dp(4), dp(16), dp(10)); gravity = Gravity.CENTER_VERTICAL }
+        org.photoall.film.export.ExportQueue.load(this)
+        queueBanner = TextView(this).apply {
+            textSize = 14f; typeface = Style.medium; setTextColor(Style.TEXT); gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), 0, dp(16), 0)
+            background = Style.surface(this@GalleryActivity, fill = Style.SURFACE, radiusDp = 12f)
+            Style.pressable(this)
+            setOnClickListener { org.photoall.film.ui.PageMotion.start(this@GalleryActivity, Intent(this@GalleryActivity, org.photoall.film.export.ExportQueueActivity::class.java)) }
+            visibility = View.GONE
+        }
         restoreBanner = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(10), dp(8), dp(10))
@@ -162,32 +232,38 @@ class GalleryActivity : Activity() {
         }
         grid = GridView(this).apply {
             numColumns = 3
-            horizontalSpacing = dp(6)
-            verticalSpacing = dp(10)
+            horizontalSpacing = if (apple) dp(2) else dp(6)
+            verticalSpacing = if (apple) dp(2) else dp(10)
             stretchMode = GridView.STRETCH_COLUMN_WIDTH
-            setPadding(dp(12), dp(12), dp(12), dp(24))
+            if (apple) setPadding(0, 0, 0, dp(24)) else setPadding(dp(12), dp(12), dp(12), dp(24))
             clipToPadding = false
             selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
-            // the contact sheet comes up cell by cell, row by row
-            layoutAnimation = android.view.animation.GridLayoutAnimationController(
-                android.view.animation.AnimationUtils.loadAnimation(this@GalleryActivity, org.photoall.film.R.anim.grid_cell_in),
-                0.12f, 0.16f)
             setOnItemClickListener { _, _, cell, _ ->
                 // the first cell brings the user's own pictures in to develop
                 if (cell == 0) {
-                    if (!selecting) startActivity(Intent(this@GalleryActivity, ImportActivity::class.java))
+                    if (!selecting) {
+                        val dest = if (tetherMode) Intent(this@GalleryActivity, org.photoall.tether.ui.MainActivity::class.java)
+                        else Intent(this@GalleryActivity, ImportActivity::class.java)
+                        org.photoall.film.ui.PageMotion.start(this@GalleryActivity, dest)
+                    }
                     return@setOnItemClickListener
                 }
                 val position = cell - 1
                 val photo = photos[position]
                 if (selecting) toggle(photo)
-                else {
+                else if (tetherMode) {
+                    val te = tetherShownEntries.getOrNull(position)
+                    if (te != null) ViewerActivity.openTether(this@GalleryActivity, te.id, tetherKind!!)
+                } else {
                     coach?.event("open")
-                    startActivity(Intent(this@GalleryActivity, ViewerActivity::class.java)
-                    .putExtra(ViewerActivity.INDEX, position)
-                    .putExtra(ViewerActivity.FAVORITES, favoritesOnly)
-                    .putExtra(ViewerActivity.FILM, film)
-                    .putExtra(ViewerActivity.PRIVATE, privateOnly))
+                    org.photoall.film.ui.PageMotion.start(
+                        this@GalleryActivity,
+                        Intent(this@GalleryActivity, ViewerActivity::class.java)
+                            .putExtra(ViewerActivity.INDEX, position)
+                            .putExtra(ViewerActivity.FAVORITES, favoritesOnly)
+                            .putExtra(ViewerActivity.FILM, film)
+                            .putExtra(ViewerActivity.PRIVATE, privateOnly),
+                    )
                 }
             }
             setOnItemLongClickListener { _, _, cell, _ ->
@@ -205,21 +281,111 @@ class GalleryActivity : Activity() {
         // The film base: a strip of sprocket holes along the top, frames below.
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Style.BG) // the theme's ground, as the rest of the app
+            background = org.photoall.film.ui.Style.ground() // the theme's ground, as the rest of the app
             addView(SprocketStrip(this@GalleryActivity), LinearLayout.LayoutParams(-1, dp(12)))
             addView(FrameLayout(this@GalleryActivity).apply {
                 addView(grid, FrameLayout.LayoutParams(-1, -1))
                 addView(empty, FrameLayout.LayoutParams(-1, -1))
             }, LinearLayout.LayoutParams(-1, 0, 1f))
         }
+        if (apple) {
+            // the photos fill the screen; the header floats over them, fading into them
+            val header = LinearLayout(this).also { headerFade = it }.apply {
+                orientation = LinearLayout.VERTICAL
+                background = android.graphics.drawable.GradientDrawable(
+                    android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                    if (tetherMode) intArrayOf(0xeb101014.toInt(), 0xcc101014.toInt(), 0x00101014)
+                    else intArrayOf(0xf7f2f2f7.toInt(), 0xe6f2f2f7.toInt(), 0x00f2f2f7),
+                )
+                addView(browseBar, LinearLayout.LayoutParams(-1, dp(64)))
+                addView(selectBar, LinearLayout.LayoutParams(-1, dp(56)))
+                addView(HorizontalScrollView(this@GalleryActivity).apply {
+                    isHorizontalScrollBarEnabled = false
+                    clipToPadding = false
+                    addView(chips)
+                })
+                addView(queueBanner, LinearLayout.LayoutParams(-1, dp(44)).apply {
+                    marginStart = dp(12); marginEnd = dp(12); bottomMargin = dp(10)
+                })
+                addView(restoreBanner, LinearLayout.LayoutParams(-1, -2).apply {
+                    marginStart = dp(12); marginEnd = dp(12); bottomMargin = dp(10)
+                })
+                setPadding(0, 0, 0, dp(14))
+            }
+            browseBar.setPadding(dp(8), 0, dp(12), 0)
+            chips.setPadding(dp(12), dp(2), dp(12), dp(6))
+            var barsBottom = 0
+            header.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+                val pad = bottom - top - dp(10)
+                if (pad != grid.paddingTop) {
+                    grid.setPadding(0, pad, 0, barsBottom + dp(24))
+                    if (!scrolledByHand) grid.post { grid.setSelection(0) }
+                }
+            }
+            grid.setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
+                override fun onScrollStateChanged(v: android.widget.AbsListView, state: Int) {
+                    if (state == android.widget.AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL) scrolledByHand = true
+                    val moving = state != android.widget.AbsListView.OnScrollListener.SCROLL_STATE_IDLE
+                    org.photoall.film.ui.LiquidKeys.setFrozen(header, moving)
+                    if (!moving) {
+                        lastGlassRefresh = android.os.SystemClock.uptimeMillis()
+                        org.photoall.film.ui.LiquidKeys.refresh(header)
+                    }
+                }
+                override fun onScroll(v: android.widget.AbsListView, first: Int, visible: Int, total: Int) {
+                    // Header glass stays GPU-cached while scrolling so LiquidGlassView never re-captures the grid on UI thread.
+                }
+            })
+            // the contact sheet built above is not used: its grid and empty note move here
+            for (v in listOf(grid, empty)) (v.parent as? ViewGroup)?.removeView(v)
+            setContentView(FrameLayout(this).apply {
+                background = org.photoall.film.ui.Style.ground()
+                // the photos' layer, on the same ground as the window's: what the header's glass bends
+                val photos = FrameLayout(this@GalleryActivity).apply {
+                    background = org.photoall.film.ui.Style.Ambient(dark = true)
+                    addView(grid, FrameLayout.LayoutParams(-1, -1))
+                    addView(empty, FrameLayout.LayoutParams(-1, -1))
+                }
+                addView(photos, FrameLayout.LayoutParams(-1, -1))
+                addView(header, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+                // the header's keys of glass: the photos under them, as Apple's. Only the photos'
+                // layer beside the header, never a view that holds the glass itself (drawn into
+                // its own glass, the screen's drawing looped until it crashed)
+                org.photoall.film.ui.LiquidKeys.sampleFrom(header, photos)
+                setOnApplyWindowInsetsListener { view, insets ->
+                    val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                    view.setPadding(bars.left, 0, bars.right, 0)
+                    header.setPadding(0, bars.top, 0, dp(14))
+                    barsBottom = bars.bottom
+                    if (grid.paddingBottom != bars.bottom + dp(24)) grid.setPadding(0, grid.paddingTop, 0, bars.bottom + dp(24))
+                    insets
+                }
+            })
+            if (savedInstanceState == null && android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                val ease = android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f)
+                org.photoall.film.ui.LiquidKeys.setFrozen(header, true)
+                header.alpha = 0f; header.translationY = -dp(10).toFloat()
+                header.animate().alpha(1f).translationY(0f).setDuration(220L).setInterpolator(ease).withLayer()
+                    .withEndAction {
+                        org.photoall.film.ui.LiquidKeys.setFrozen(header, false)
+                        org.photoall.film.ui.LiquidKeys.refresh(header)
+                    }.start()
+                grid.alpha = 0f; grid.translationY = dp(16).toFloat()
+                grid.animate().alpha(1f).translationY(0f).setStartDelay(25L).setDuration(270L).setInterpolator(ease).withLayer().start()
+            }
+            return
+        }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Style.BG)
+            background = org.photoall.film.ui.Style.ground()
             addView(browseBar, LinearLayout.LayoutParams(-1, dp(56)))
             addView(selectBar, LinearLayout.LayoutParams(-1, dp(56)))
             addView(HorizontalScrollView(this@GalleryActivity).apply { isHorizontalFadingEdgeEnabled = true; setFadingEdgeLength((28 * resources.displayMetrics.density).toInt());
                 isHorizontalScrollBarEnabled = false
                 addView(chips)
+            })
+            addView(queueBanner, LinearLayout.LayoutParams(-1, dp(44)).apply {
+                marginStart = dp(12); marginEnd = dp(12); bottomMargin = dp(10)
             })
             addView(restoreBanner, LinearLayout.LayoutParams(-1, -2).apply {
                 marginStart = dp(12); marginEnd = dp(12); bottomMargin = dp(10)
@@ -251,8 +417,14 @@ class GalleryActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        restoreBanner.visibility = if (!canReadAll() &&
+        org.photoall.film.export.ExportQueue.listen(queueChanged); syncQueue()
+        restoreBanner.visibility = if (!tetherMode && !canReadAll() &&
             !getSharedPreferences("gallery", Context.MODE_PRIVATE).getBoolean("restore_dismissed", false)) View.VISIBLE else View.GONE
+        // Paint immediately from the last known snapshot so the grid appears on Frame 0 without blank stutter.
+        if (!tetherMode && all.isEmpty() && !favoritesOnly && lastAllSnapshot.isNotEmpty()) {
+            all = lastAllSnapshot
+            applyFilter(lastFilmsSnapshot)
+        }
         reload()
         contentResolver.registerContentObserver(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, mediaWatch)
         folderWatch = object : android.os.FileObserver(Photos.privateDir(this),
@@ -262,6 +434,7 @@ class GalleryActivity : Activity() {
     }
 
     override fun onPause() {
+        org.photoall.film.export.ExportQueue.unlisten(queueChanged)
         contentResolver.unregisterContentObserver(mediaWatch)
         folderWatch?.stopWatching()
         folderWatch = null
@@ -271,6 +444,10 @@ class GalleryActivity : Activity() {
 
     override fun onDestroy() {
         grid.removeCallbacks(reloadSoon)
+        grid.setOnScrollListener(null)
+        grid.adapter = null
+        shown.clear()
+        pending.clear()
         loader.shutdownNow()
         super.onDestroy()
     }
@@ -312,23 +489,148 @@ class GalleryActivity : Activity() {
     @Deprecated("System confirmation for favourites / recycle bin")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION") super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 2 && resultCode == RESULT_OK && pendingTetherDelete.isNotEmpty()) {
+            org.photoall.tether.develop.Library.forget(this, pendingTetherDelete)
+            pendingTetherDelete = emptyList()
+        }
         if (resultCode == RESULT_OK) endSelection()
         reload()
     }
 
+    override fun onPostCreate(savedInstanceState: Bundle?) {
+        super.onPostCreate(savedInstanceState)
+        // the ground is ready from the app's start: painted before the first frame (no white
+        // flash before the colour comes)
+        if (apple && org.photoall.film.ui.Style.ambient != null) {
+            paintGround()
+            (org.photoall.film.ui.Style.ambientOf as? android.net.Uri)?.let { groundOf = it }
+        }
+    }
+
     private fun reload() {
+        if (tetherMode) {
+            loader.later {
+                org.photoall.tether.develop.Library.load(this)
+                val entries = if (tetherKind == org.photoall.tether.develop.Library.ORIGINAL)
+                    org.photoall.tether.develop.Library.originals()
+                else
+                    org.photoall.tether.develop.Library.prints()
+                val mapped = entries.map { e ->
+                    val desc = e.recipe?.let { r -> runCatching { org.photoall.tether.engine.Recipe.fromJson(r).summary() }.getOrDefault("") } ?: ""
+                    Photos.Photo(
+                        uri = android.net.Uri.parse(e.uri),
+                        name = e.name,
+                        width = e.width.coerceAtLeast(1),
+                        height = e.height.coerceAtLeast(1),
+                        taken = (if (e.shotTime > 0L) e.shotTime else e.time) / 1000L,
+                        bytes = e.id,
+                        favorite = false,
+                        description = desc,
+                    )
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    tetherAllEntries = entries
+                    all = mapped
+                    groundFromLatest()
+                    applyFilter(emptyList())
+                }
+            }
+            return
+        }
+        val favOnly = favoritesOnly
         loader.later {
-            val list = Photos.list(this, favoritesOnly)
+            val list = Photos.list(this, favOnly)
+            val films = list.map { Photos.filmOf(it) }.filter { it.isNotEmpty() }.groupingBy { it }.eachCount()
+                .entries.sortedByDescending { it.value }.map { it.key }
+            if (!favOnly) {
+                lastAllSnapshot = list
+                lastFilmsSnapshot = films
+            }
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 all = list
-                applyFilter()
+                groundFromLatest()
+                applyFilter(films)
             }
         }
     }
 
+    /**
+     * The ground (Apple's Photos layout): the latest photo's own colours, deep and frosted — its main
+     * tone at the top into its second, a soft glow up high, darker corners, a fine grain — so the
+     * album wears the colour of what was last taken. The header's fade takes the same colour.
+     */
+    /** The ground and the header's fade in the latest photo's colours (read at the app's start). */
+    private fun paintGround() {
+        val top = org.photoall.film.ui.Style.ambientTop
+        window.setBackgroundDrawable(org.photoall.film.ui.Style.Ambient(dark = true))
+        // the content's own ground steps aside for the window's (the glass's ground view kept)
+        window.decorView.findViewById<android.view.ViewGroup>(android.R.id.content)?.let { content ->
+            for (i in 0 until content.childCount) content.getChildAt(i).let { if (it !is org.photoall.film.ui.LiquidKeys.Ground) it.background = null }
+        }
+        // the header's colour goes over with the ground's (Style.setAmbient's fade)
+        val from = headerTop
+        headerTop = top
+        headerAnim?.cancel()
+        if (from == null || from == top || org.photoall.film.ui.Skin.calm) paintHeader(top)
+        else headerAnim = android.animation.ValueAnimator.ofArgb(from, top).apply {
+            duration = 450
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener { paintHeader(it.animatedValue as Int) }
+            start()
+        }
+    }
+
+    private var headerTop: Int? = null
+    private var headerAnim: android.animation.ValueAnimator? = null
+
+    private fun paintHeader(top: Int) {
+        val colors = intArrayOf((top and 0x00ffffff) or 0xcc000000.toInt(), (top and 0x00ffffff) or 0x66000000, (top and 0x00ffffff) or 0x26000000, top and 0x00ffffff)
+        val fade = headerFade ?: return
+        (fade.background as? android.graphics.drawable.GradientDrawable)?.takeIf { it.orientation == android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM }
+            ?.let { it.colors = colors; return }
+        fade.background = android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM, colors)
+    }
+
+    private fun groundFromLatest() {
+        if (!apple) return
+        val latest = all.firstOrNull() ?: return
+        if (latest.uri == groundOf) return
+        groundOf = latest.uri
+        loader.later {
+            val thumb = Photos.thumbnail(this, latest) ?: return@later
+            val soft = if (thumb.config == android.graphics.Bitmap.Config.HARDWARE) thumb.copy(android.graphics.Bitmap.Config.ARGB_8888, false) else thumb
+            if (soft == null) return@later
+            // the photo's colours, frosted, as the glass ground (the panes over it bend them)
+            org.photoall.film.ui.Style.setAmbient(soft, latest.uri)
+            runOnUiThread { if (!isFinishing) paintGround() }
+        }
+    }
+
     /** The chips from what is in the album, then the grid for the chosen filter. */
-    private fun applyFilter() {
-        val films = all.map { Photos.filmOf(it) }.filter { it.isNotEmpty() }.groupingBy { it }.eachCount()
+    private fun applyFilter(precomputedFilms: List<String>? = null) {
+        if (tetherMode) {
+            restoreBanner.visibility = View.GONE
+            tetherShownEntries = tetherAllEntries
+            photos = all
+            selected.retainAll(photos.map { it.uri }.toSet())
+
+            chips.removeAllViews()
+            fun add(text: String, on: Boolean, onClick: () -> Unit) =
+                chips.addView(chip(text, on, onClick), LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
+            val isPrint = tetherKind != org.photoall.tether.develop.Library.ORIGINAL
+            add("成片", isPrint) { if (!isPrint) { tetherKind = org.photoall.tether.develop.Library.PRINT; reload() } }
+            add("原片", !isPrint) { if (isPrint) { tetherKind = org.photoall.tether.develop.Library.ORIGINAL; reload() } }
+
+            subtitle.text = if (isPrint) "TETHER · ${photos.size} 张成片" else "TETHER · ${photos.size} 张原片"
+            empty.text = if (isPrint) "还没有联机成片\n接上相机按快门，冲洗好的照片会保存在这里" else "还没有保存原片\n在联机设置或存储卡里勾选原片后会出现在这里"
+            empty.visibility = if (photos.isEmpty()) View.VISIBLE else View.GONE
+            grid.adapter = Adapter()
+            refreshSelection()
+            return
+        }
+        val films = precomputedFilms ?: all.map { Photos.filmOf(it) }.filter { it.isNotEmpty() }.groupingBy { it }.eachCount()
             .entries.sortedByDescending { it.value }.map { it.key }
         if (film != null && film !in films) film = null
         photos = Photos.filter(all, film, privateOnly)
@@ -355,8 +657,13 @@ class GalleryActivity : Activity() {
         // photo, or a fresh photo arriving, refreshes in place so the scroll position stays put
         val key = Triple(favoritesOnly, film, privateOnly)
         val adapter = grid.adapter as? Adapter
-        if (adapter == null || key != shownFilter) grid.adapter = Adapter() else adapter.notifyDataSetChanged()
-        if (key != shownFilter) grid.scheduleLayoutAnimation()
+        val isNewAdapter = adapter == null || key != shownFilter
+        if (isNewAdapter) {
+            grid.adapter = Adapter()
+            if (!scrolledByHand) grid.post { if (!scrolledByHand) grid.setSelection(0) }
+        } else {
+            adapter.notifyDataSetChanged()
+        }
         shownFilter = key
         refreshSelection()
         if (!coachShown && !getSharedPreferences("coach", Context.MODE_PRIVATE).getBoolean("gallery", false)) {
@@ -376,12 +683,20 @@ class GalleryActivity : Activity() {
             if (grid.firstVisiblePosition <= position && position <= grid.lastVisiblePosition)
                 grid.getChildAt(position - grid.firstVisiblePosition) else null
         val steps = listOf(
-            org.photoall.film.ui.Coach.Step("旧照片，也能重冲",
-                "第一格是暗房的入口：选一张手机里的照片，\n配上胶卷、相纸与风格，再冲一遍。",
-                target = { cell(0) }, button = "下一步"),
-            org.photoall.film.ui.Coach.Step("点开一张",
-                "轻点照片细看；底栏「信息」里有直方图与拍摄档案，「边框」可添片边与日期。\n长按照片，进入多选。",
-                target = { cell(1) }, waitFor = "open", gesture = org.photoall.film.ui.Coach.Gesture.TAP, button = "知道了"),
+            org.photoall.film.ui.Coach.Step(
+                "导入冲洗",
+                "相册照片与相机 RAW 均可重冲。",
+                target = { cell(0) },
+                button = "下一步",
+            ),
+            org.photoall.film.ui.Coach.Step(
+                "查看与批量",
+                "轻点看大图与修图，长按多选。",
+                target = { cell(1) },
+                waitFor = "open",
+                gesture = org.photoall.film.ui.Coach.Gesture.TAP,
+                button = "知道了",
+            ),
         )
         val coach = org.photoall.film.ui.Coach(this, steps) { _ ->
             this.coach = null
@@ -486,17 +801,60 @@ class GalleryActivity : Activity() {
 
     private fun chosen() = photos.filter { it.uri in selected }
 
+    /** 拼贴: the photos chosen laid on a board, in the order they are shown (RAW files left out, said so). */
+    private fun collage() {
+        val all = chosen()
+        if (all.isEmpty()) return
+        val usable = all.filter { !it.name.endsWith(".dng", true) }
+        if (usable.isEmpty()) { android.widget.Toast.makeText(this, "RAW 文件不能拼贴，先冲洗成 JPEG", android.widget.Toast.LENGTH_SHORT).show(); return }
+        if (usable.size < all.size) android.widget.Toast.makeText(this, "${all.size - usable.size} 张 RAW 文件没有放进拼贴", android.widget.Toast.LENGTH_SHORT).show()
+        org.photoall.film.ui.PageMotion.start(this, studio.photoall.platform.Workspace.intentMany(this, "prism", usable.map { it.uri }, usable.any { it.file != null }))
+        endSelection()
+    }
+
+    /** 照片书: the photos chosen, in the order shown, made into a book (RAW files left out, said so). */
+    private fun zine() {
+        val all = chosen()
+        if (all.isEmpty()) return
+        val usable = all.filter { !it.name.endsWith(".dng", true) }
+        if (usable.isEmpty()) { android.widget.Toast.makeText(this, "RAW 文件不能做成照片书，先冲洗成 JPEG", android.widget.Toast.LENGTH_SHORT).show(); return }
+        if (usable.size < all.size) android.widget.Toast.makeText(this, "${all.size - usable.size} 张 RAW 文件没有放进照片书", android.widget.Toast.LENGTH_SHORT).show()
+        org.photoall.film.ui.PageMotion.start(
+            this,
+            Intent(this, org.photoall.film.zine.ZineActivity::class.java)
+                .putParcelableArrayListExtra(org.photoall.film.zine.ZineActivity.EXTRA_PHOTOS, ArrayList(usable.map { it.uri })),
+        )
+        endSelection()
+    }
+
     private fun share() {
         val uris = ArrayList(chosen().map { it.uri })
         if (uris.isEmpty()) return
         val intent = if (uris.size == 1) Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris[0])
         else Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-        startActivity(Intent.createChooser(intent.setType("image/jpeg").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "分享照片"))
+        startActivity(Intent.createChooser(intent.setType("image/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "分享照片"))
     }
 
     private fun trash() {
         val chosen = chosen()
         if (chosen.isEmpty()) return
+        if (tetherMode) {
+            val uris = chosen.map { it.uri.toString() }.toSet()
+            val entries = tetherShownEntries.filter { it.uri in uris }
+            if (entries.isEmpty()) return
+            DeleteConfirm.show(this, chosen) {
+                val consent = org.photoall.tether.develop.Library.delete(this, entries)
+                if (consent != null) {
+                    pendingTetherDelete = entries
+                    @Suppress("DEPRECATION")
+                    startIntentSenderForResult(consent, 2, null, 0, 0, 0)
+                } else {
+                    endSelection()
+                    reload()
+                }
+            }
+            return
+        }
         DeleteConfirm.show(this, chosen) {
             loader.later {
                 val request = Photos.trash(this, chosen)
@@ -509,8 +867,24 @@ class GalleryActivity : Activity() {
     @Suppress("DEPRECATION")
     private fun ask(request: PendingIntent) = startIntentSenderForResult(request.intentSender, 1, null, 0, 0, 0)
 
+    /** Fixed-size grid thumbnail ImageView: avoids redundant full-tree requestLayout() when recycling cells. */
+    private class CellImageView(context: Context) : ImageView(context) {
+        private var suppressLayout = false
+        fun setBitmapFast(bm: Bitmap?) {
+            suppressLayout = isLaidOut && width > 0 && height > 0
+            setImageBitmap(bm)
+            suppressLayout = false
+        }
+        override fun requestLayout() {
+            if (!suppressLayout) super.requestLayout()
+        }
+    }
+
     /** One frame: the picture (3:4), and under it the frame number and the film. */
     private inner class Adapter : BaseAdapter() {
+        private val favDot = Dot(Style.ACCENT)
+        private val checkOn = Icon(Icon.Kind.CHECK, Style.ACCENT, 2f, filled = true)
+        private val checkOff = Icon(Icon.Kind.CHECK, Color.WHITE, 2f, filled = false)
         // cell 0 is the import frame; the photos follow it
         override fun getCount() = photos.size + 1
         override fun getItem(position: Int): Any = if (position == 0) IMPORT else photos[position - 1]
@@ -527,13 +901,15 @@ class GalleryActivity : Activity() {
             val cell = (convertView as? LinearLayout) ?: LinearLayout(this@GalleryActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(FrameLayout(this@GalleryActivity).apply {
-                    addView(ImageView(this@GalleryActivity).apply {
+                    addView(CellImageView(this@GalleryActivity).apply {
                         scaleType = ImageView.ScaleType.CENTER_CROP
                         setBackgroundColor(Style.SURFACE)
-                        clipToOutline = true
-                        outlineProvider = object : android.view.ViewOutlineProvider() {
-                            override fun getOutline(view: View, outline: android.graphics.Outline) =
-                                outline.setRoundRect(0, 0, view.width, view.height, dp(3).toFloat())
+                        if (!apple) {
+                            clipToOutline = true
+                            outlineProvider = object : android.view.ViewOutlineProvider() {
+                                override fun getOutline(view: View, outline: android.graphics.Outline) =
+                                    outline.setRoundRect(0, 0, view.width, view.height, dp(3).toFloat())
+                            }
                         }
                     }, FrameLayout.LayoutParams(-1, -1))
                     addView(ImageView(this@GalleryActivity), FrameLayout.LayoutParams(dp(22), dp(22), Gravity.TOP or Gravity.END)
@@ -541,6 +917,7 @@ class GalleryActivity : Activity() {
                 }, LinearLayout.LayoutParams(-1, 0, 1f))
                 addView(LinearLayout(this@GalleryActivity).apply {
                     setPadding(dp(1), dp(4), dp(1), 0)
+                    visibility = if (apple) View.GONE else View.VISIBLE
                     addView(edgeText(), LinearLayout.LayoutParams(-2, -2))
                     addView(View(this@GalleryActivity), LinearLayout.LayoutParams(0, 1, 1f))
                     addView(edgeText().apply {
@@ -549,45 +926,65 @@ class GalleryActivity : Activity() {
                     }, LinearLayout.LayoutParams(-2, -2))
                 })
             }
-            cell.layoutParams = AbsListView.LayoutParams(width, width * 4 / 3 + dp(18))
+            val targetH = if (apple) width else width * 4 / 3 + dp(18)
+            val lp = cell.layoutParams as? AbsListView.LayoutParams
+            if (lp == null || lp.width != width || lp.height != targetH) {
+                cell.layoutParams = AbsListView.LayoutParams(width, targetH)
+            }
             val frame = cell.getChildAt(0) as FrameLayout
-            val image = frame.getChildAt(0) as ImageView
+            val image = frame.getChildAt(0) as CellImageView
             val mark = frame.getChildAt(1) as ImageView
-            val edge = cell.getChildAt(1) as LinearLayout
             val photo = photos[position]
-            val isSelected = photo.uri in selected
+            val isSelected = selecting && photo.uri in selected
             image.animate().cancel()
-            image.alpha = if (selecting && !isSelected) 0.45f else 1f
+            val targetAlpha = if (selecting && !isSelected) 0.45f else 1f
+            if (image.alpha != targetAlpha) image.alpha = targetAlpha
             mark.setImageDrawable(when {
-                selecting -> Icon(Icon.Kind.CHECK, if (isSelected) Style.ACCENT else Color.WHITE, 2f, filled = isSelected)
-                photo.favorite -> Dot(Style.ACCENT)
+                selecting -> if (isSelected) checkOn else checkOff
+                photo.favorite -> favDot
                 else -> null
             })
-            // Newest first, numbered like a roll: the newest frame has the highest number.
-            (edge.getChildAt(0) as TextView).text = "${photos.size - position}"
-            val name = Photos.filmOf(photo)
-            (edge.getChildAt(2) as TextView).apply {
-                // the film gives way to the frame number: cut short, never overlapping it
-                maxWidth = width - dp(30)
-                text = (if (name == "直出" || name.isEmpty()) name else CanisterView.displayName(name)).uppercase()
+            if (!apple) {
+                val edge = cell.getChildAt(1) as LinearLayout
+                (edge.getChildAt(0) as TextView).text = "${photos.size - position}"
+                val name = Photos.filmOf(photo)
+                (edge.getChildAt(2) as TextView).apply {
+                    maxWidth = width - dp(30)
+                    text = (if (name == "直出" || name.isEmpty()) name else CanisterView.displayName(name)).uppercase()
+                }
             }
             // keyed by size too: a photo still being written gets a new key once it is complete
             val key = "${photo.uri}#${photo.bytes}"
+            (image.tag as? String)?.let { shown.remove(it) }
+            shown.add(key)
             image.tag = key
             val cached = cache.get(key)
-            image.setImageBitmap(cached)
-            if (cached == null) loader.later {
-                val thumb = Photos.thumbnail(this@GalleryActivity, photo) ?: return@later
-                cache.put(key, thumb)
+            image.setBitmapFast(cached)
+            if (cached == null && pending.add(key)) loader.later {
+                // swiped past before its turn came: the cells on screen go first
+                if (key !in shown) { runOnUiThread { pending.remove(key) }; return@later }
+                val thumb = Photos.thumbnail(this@GalleryActivity, photo)
+                // its texture goes up now, off the swipe's frames
+                thumb?.prepareToDraw()
+                if (thumb != null) cache.put(key, thumb)
                 runOnUiThread {
-                    if (image.tag != key) return@runOnUiThread
+                    pending.remove(key)
+                    if (thumb == null) return@runOnUiThread
+                    // the cell went to another photo meanwhile: whichever cell shows this one now
+                    if (image.tag != key) {
+                        for (i in 0 until grid.childCount) {
+                            val other = ((grid.getChildAt(i) as? LinearLayout)?.getChildAt(0) as? FrameLayout)?.getChildAt(0) as? CellImageView
+                            if (other?.tag == key) other.setBitmapFast(thumb)
+                        }
+                        return@runOnUiThread
+                    }
                     // frames develop in: a short fade as each thumbnail arrives, to the
                     // frame's own brightness (never to wherever an earlier fade had got to)
                     val target = if (selecting && photo.uri !in selected) 0.45f else 1f
                     image.animate().cancel()
-                    image.setImageBitmap(thumb)
+                    image.setBitmapFast(thumb)
                     image.alpha = 0f
-                    image.animate().alpha(target).setDuration(180).start()
+                    image.animate().alpha(target).setDuration(110).start()
                 }
             }
             return cell
@@ -633,7 +1030,13 @@ class GalleryActivity : Activity() {
                 addView(edgeText().apply { text = "IMPORT" }, LinearLayout.LayoutParams(-2, -2))
             })
         }
-        cell.layoutParams = AbsListView.LayoutParams(width, width * 4 / 3 + dp(18))
+        cell.layoutParams = AbsListView.LayoutParams(width, if (apple) width else width * 4 / 3 + dp(18))
+        if (apple && convertView == null) (cell as LinearLayout).let {
+            it.getChildAt(1).visibility = View.GONE
+            // square, as the pictures beside it (Style.surface would round glass to 12 dp at least)
+            it.getChildAt(0).background = if (Style.glass) Style.Glass(resources.displayMetrics.density, Style.SURFACE, 0f)
+                else Style.surface(this, fill = Style.SURFACE, radiusDp = 0f)
+        }
         cell.alpha = if (selecting) 0.35f else 1f
         return cell
     }
@@ -652,7 +1055,7 @@ class GalleryActivity : Activity() {
         contentDescription = description
         setImageDrawable(Icon(kind, Style.TEXT))
         setPadding(dp(13), dp(13), dp(13), dp(13))
-        background = Style.surface(this@GalleryActivity, fill = Color.TRANSPARENT, radiusDp = 24f)
+        background = Style.surface(this@GalleryActivity, fill = if (apple) Style.SURFACE else Color.TRANSPARENT, radiusDp = 24f)
         setOnClickListener { onClick() }
     }
 
@@ -790,6 +1193,10 @@ class GalleryActivity : Activity() {
                     p.color = 0xffff2b1c.toInt()
                     c.drawCircle(r.left + 10 * d, r.centerY(), 2.2f * d, p)
                 }
+                10 -> { // 圣诞: a length of the negative, its holes lit
+                    org.photoall.film.ui.Christmas.tape(c, r, rad, d)
+                    text(c, org.photoall.film.ui.Christmas.CREAM, Typeface.DEFAULT_BOLD, size = 0.95f)
+                }
                 else -> { // 风: bone paper, a fine ink line, an ultramarine stroke under the word
                     p.color = 0xffefede6.toInt(); c.drawRoundRect(r, rad, rad, p)
                     line.color = 0xff121212.toInt(); line.strokeWidth = 1 * d
@@ -813,6 +1220,16 @@ class GalleryActivity : Activity() {
         setOnClickListener { onClick() }
     }
 
+    /** Apple's capsule button over the photos: frosted white, ink words. */
+    private fun capsuleButton(text: String, onClick: () -> Unit) = TextView(this).apply {
+        this.text = text; textSize = 15f; typeface = Style.medium; setTextColor(Style.TEXT)
+        gravity = Gravity.CENTER
+        setPadding(dp(16), 0, dp(16), 0)
+        background = Style.surface(this@GalleryActivity, fill = Style.SURFACE, radiusDp = 18f)
+        Style.pressable(this)
+        setOnClickListener { onClick() }
+    }
+
     /** A filter chip: filled in the text colour when on, outlined when off. */
     private fun chip(text: String, on: Boolean, onClick: () -> Unit) = Button(this).apply {
         this.text = text
@@ -826,9 +1243,11 @@ class GalleryActivity : Activity() {
         setPadding(paddingLeft, dp(5), paddingRight, dp(5))
         minHeight = dp(32); minimumHeight = dp(32)
         Style.pressable(this)
-        background = Style.surface(this@GalleryActivity, fill = if (on) Style.TEXT else Color.TRANSPARENT, radiusDp = 16f,
-            stroke = if (on) 0 else Style.HAIRLINE)
-        setTextColor(if (on) Style.BG else Style.TEXT_2)
+        background = if (apple) Style.surface(this@GalleryActivity, fill = if (on) Style.TEXT else Style.SURFACE, radiusDp = 16f)
+            else Style.surface(this@GalleryActivity, fill = if (on) Style.TEXT else Color.TRANSPARENT, radiusDp = 16f,
+                stroke = if (on) 0 else Style.HAIRLINE)
+        // 经典: the words white on the glass (grey read dim over a photo's colours)
+        setTextColor(if (on) Style.BG else if (Style.glass) Style.TEXT else Style.TEXT_2)
         typeface = if (on) Style.medium else Style.regular
         setOnClickListener { onClick() }
     }
@@ -866,10 +1285,48 @@ class GalleryActivity : Activity() {
 
     companion object {
         // Film base and edge print: the same in every theme.
+        /** The filter to open on (a film, or 拼贴 / 拼贴相机 / AI 修图 as photos are described). */
+        const val EXTRA_FILM = "film"
+        const val EXTRA_TETHER_KIND = "tether_kind"
+
+        fun openTether(context: Context, kind: String = org.photoall.tether.develop.Library.PRINT) {
+            val i = Intent(context, GalleryActivity::class.java)
+                .putExtra(EXTRA_TETHER_KIND, kind)
+            if (context is Activity) org.photoall.film.ui.PageMotion.start(context, i) else context.startActivity(i)
+        }
         const val FILM_BASE = 0xff121110.toInt()
         private const val READ_REQUEST = 3
         private val IMPORT = Any()
         const val FILM_INK = 0xffe2a33c.toInt()
         const val FILM_INK_DIM = 0xff8a7550.toInt()
+
+        // Shared process-wide thumbnail & list cache so opening 图库 paints instantaneously without stutter.
+        private val sharedThumbCache = object : LruCache<String, Bitmap>(64 * 1024 * 1024) {
+            override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+        }
+        @Volatile private var lastAllSnapshot: List<Photos.Photo> = emptyList()
+        @Volatile private var lastFilmsSnapshot: List<String> = emptyList()
+
+        /** Pre-warms the photo list & first screen of thumbnails in background so entering 图库 feels instant. */
+        fun prewarm(context: Context) {
+            val app = context.applicationContext
+            if (lastAllSnapshot.isNotEmpty()) return
+            Thread {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+                runCatching {
+                    val list = Photos.list(app, false)
+                    val films = list.map { Photos.filmOf(it) }.filter { it.isNotEmpty() }.groupingBy { it }.eachCount()
+                        .entries.sortedByDescending { it.value }.map { it.key }
+                    lastAllSnapshot = list
+                    lastFilmsSnapshot = films
+                    for (photo in list.take(12)) {
+                        val key = "${photo.uri}#${photo.bytes}"
+                        if (sharedThumbCache.get(key) == null) {
+                            Photos.thumbnail(app, photo)?.let { sharedThumbCache.put(key, it) }
+                        }
+                    }
+                }
+            }.apply { name = "gallery-prewarm"; start() }
+        }
     }
 }

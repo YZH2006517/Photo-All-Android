@@ -6,6 +6,7 @@
 #include <thread>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 #include "burst.h"
 #include "film_shaders.h"
@@ -43,7 +44,9 @@ enum Kernel
 {
   kSetup, kDirlut, kFast, kExpose, kDevelop, kHalin, kHalout, kScatter, kNegprint,
   kBlur, kDownsample, kDecode, kEncode, kRaw, kFusion, kChroma, kDnHalf, kDnDowncov, kDnDown, kDnAssemble, kDnDoub, kFlashmix, kFlashfrac, kFlashwb,
-  kDiffpick, kDiffuse, kFinish, kKernelCount
+  kDiffpick, kDiffuse, kFinish,
+  kEncode16, // the last: made when a deep develop first asks for it, not with the engine
+  kKernelCount
 };
 
 struct KernelSpec
@@ -64,6 +67,7 @@ constexpr KernelSpec kKernels[kKernelCount] = {
     {"dn_assemble", "SSSSSI", 32}, {"dn_doub", "SSSI", 64},  {"flashmix", "SSI", 128},
     {"flashfrac", "SSI", 64},  {"flashwb", "SSI", 80},
     {"diffpick", "SI", 16},    {"diffuse", "SSSI", 32},  {"finish", "SSI", 16},
+    {"encode16", "SIS", 128},
 };
 constexpr int kMaxBurst = 6;
 // Timestamps: one before the passes and one after each, up to this many.
@@ -143,8 +147,9 @@ void film_adaptation(int film, float out[9])
 constexpr float kScatterCoreUm = 1.9333333f;
 constexpr float kGrainSizeMatch = 0.25f;
 constexpr float kGrainAmountMatch = 3.6f;
-constexpr float kHalationMatch = 0.3f;
-constexpr float kScatterMatch = 1.75f;
+constexpr float kHalationMatch = 0.60f;
+// Emulsion scatter at the reference's scale: 1 = spektrafilm's scatter_amount default.
+constexpr float kScatterMatch = 1.0f;
 // The DIR inhibitors' long tail (the reference's diffusion_tail_um and its weight).
 constexpr float kCouplerTailUm = 200.0f;
 constexpr float kCouplerTailWeight = 0.06f;
@@ -154,6 +159,7 @@ constexpr uint32_t kPrepBytes = 2048 * sizeof(float);
 
 constexpr VkFormat kHalf = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kByte = VK_FORMAT_R8G8B8A8_UNORM;
+constexpr VkFormat kWord = VK_FORMAT_R16G16B16A16_UINT; // storage support is required of every Vulkan GPU
 
 uint16_t to_half(float value)
 {
@@ -611,6 +617,7 @@ struct FilmEngine::Impl
 
   bool init(const Lut &filmsim, const Lut &spectra, std::string &error)
   {
+    filmsim_src = filmsim;
     const char *load_error = nullptr;
     if(!load_loader(&load_error))
     {
@@ -710,6 +717,284 @@ struct FilmEngine::Impl
     return upload_image(atlas, VK_FORMAT_R8G8B8A8_UNORM, creative_lut, error);
   }
 
+  // ----- a film of the user's own (CustomStock) -----------------------------
+
+  Lut filmsim_src;          // the stocks as shipped
+  CustomStock custom_now;   // what filmsim_lut holds now
+
+  /** Rebuilds filmsim_lut with [want]'s film in its base's rows (the shipped data for base < 0). */
+  bool set_custom(const CustomStock &want, std::string &error)
+  {
+    CustomStock c = want;
+    if(c.base < 0 || c.base >= kFilmCount) c = CustomStock{};
+    if(c.mix == c.base || c.mix >= kFilmCount || c.amount <= 0.0f) { c.mix = -1; c.amount = 0.0f; }
+    if(c.mix < 0) c.amount = 0.0f;
+    const Lut &src = filmsim_src;
+    if(src.half || src.channels != 4 || src.height < static_cast<uint32_t>(kFilmCount * 3))
+    {
+      if(c == CustomStock{}) return true;
+      error = "custom film needs the f32 rgba filmsim.lut";
+      return false;
+    }
+    // a slide and a negative do not blend: the density model means different things
+    if(c.mix >= 0)
+    {
+      const float *in = reinterpret_cast<const float *>(src.texels.data());
+      auto positive = [&](int stock) { return in[((stock * 3 + 2) * src.width + 12) * 4 + 3] > 0.5f; };
+      if(positive(c.base) != positive(c.mix)) { c.mix = -1; c.amount = 0.0f; }
+    }
+    if(c == custom_now) return true;
+    Lut lut = src;
+    if(c.base >= 0) build_custom(c, lut);
+    if(device) vkDeviceWaitIdle(device);
+    destroy(filmsim_lut);
+    if(!upload_lut(lut, filmsim_lut, error)) return false;
+    custom_now = c;
+    // the calibrations were measured on the film as it was
+    print_cache.clear();
+    scan_cache.clear();
+    custom_balance.clear();
+    return true;
+  }
+
+  // A blend's print filters: the two films' fitted packs blended (resolve_auto_balance) leave
+  // a cast in between (their dyes do not mix linearly in the print), so the pack is solved
+  // once per paper: magenta and yellow moved until mid grey prints grey.
+  struct CustomBalance
+  {
+    int paper;
+    float m, y;
+  };
+  std::vector<CustomBalance> custom_balance;
+  float custom_fix_m = 0.0f, custom_fix_y = 0.0f; // added to the fitted pack (see resolve_balance)
+
+  /** resolve_auto_balance for this engine: a blend's fitted pack with its solved correction. */
+  FilmParams resolve_balance(const FilmParams &given) const
+  {
+    FilmParams p = resolve_auto_balance(given, &custom_now);
+    if(given.filter_c == kBalanceAuto && given.process == kProcessPrint &&
+       (custom_now.mix >= 0 || custom_now.roots()) && given.film == custom_now.base)
+    {
+      p.filter_m += custom_fix_m;
+      p.filter_y += custom_fix_y;
+    }
+    return p;
+  }
+
+  bool balance_custom(const FilmParams &p, const DevelopOptions &options, std::string &error)
+  {
+    const CustomStock &c = custom_now;
+    if((c.mix < 0 && !c.roots()) || p.film != c.base || p.filter_c != kBalanceAuto || p.process != kProcessPrint ||
+       !options.stages.film || !options.stages.print)
+      return true;
+    float dm = 0.0f, dy = 0.0f;
+    bool found = false;
+    for(const CustomBalance &b : custom_balance)
+      if(b.paper == p.paper) { dm = b.m; dy = b.y; found = true; }
+    if(!found)
+    {
+      // the stock as it comes: neutral development, no user tuning, nothing spatial
+      FilmParams q;
+      q.film = p.film;
+      q.paper = p.paper;
+      q.grain = 0;
+      q.halation = 0;
+      q.couplers_radius = 0.0f;
+      q.glare = 0.0f;
+      constexpr int n = 16;
+      std::vector<float> grey(n * n * 4, 0.184f);
+      for(int i = 0; i < n * n; i++) grey[i * 4 + 3] = 1.0f;
+      SourceImage src;
+      src.width = src.height = n;
+      src.rgba32f = grey.data();
+      src.space = ColourSpace::Srgb;
+      DevelopOptions o;
+      o.max_long_edge = n;
+      o.stages.custom = c;
+      auto cast = [&](float m, float y, float out[2]) {
+        custom_fix_m = m;
+        custom_fix_y = y;
+        print_cache.clear(); // keyed by the params alone, not by this correction
+        DevelopResult r;
+        if(!develop(src, q, o, r, error)) return false;
+        double s[3] = {0, 0, 0};
+        for(int i = 0; i < r.width * r.height; i++)
+          for(int k = 0; k < 3; k++) s[k] += r.rgba8[i * 4 + k];
+        for(int k = 0; k < 3; k++) s[k] = std::max(s[k], 1.0);
+        out[0] = static_cast<float>(std::log(s[1] / s[0])); // green over red: magenta's
+        out[1] = static_cast<float>(std::log(s[2] / s[0])); // blue over red: yellow's
+        return true;
+      };
+      // Damped Newton: a full step can overshoot when the starting cast is large (a stock mixed
+      // with another, e.g. a b/w one), and the old 4-step loop kept its last, never-measured
+      // step, so some mix amounts ended far off (mid grey cast of ~80 a*b*). A step is taken only
+      // if it lowers the measured cast, otherwise halved; the result is always a measured point.
+      constexpr float h = 0.04f;
+      auto size = [](const float v[2]) { return std::max(std::abs(v[0]), std::abs(v[1])); };
+      float e[2];
+      if(!cast(dm, dy, e)) return false;
+      for(int it = 0; it < 8 && size(e) >= 0.006f; it++)
+      {
+        float em[2], ey[2];
+        if(!cast(dm + h, dy, em) || !cast(dm, dy + h, ey)) return false;
+        const float j00 = (em[0] - e[0]) / h, j10 = (em[1] - e[1]) / h;
+        const float j01 = (ey[0] - e[0]) / h, j11 = (ey[1] - e[1]) / h;
+        const float det = j00 * j11 - j01 * j10;
+        if(std::abs(det) < 1e-6f) break;
+        const float sm = -(j11 * e[0] - j01 * e[1]) / det, sy = -(j00 * e[1] - j10 * e[0]) / det;
+        bool moved = false;
+        for(float k = 1.0f; k > 0.05f && !moved; k *= 0.5f)
+        {
+          const float tm = std::clamp(dm + k * sm, -0.5f, 0.5f), ty = std::clamp(dy + k * sy, -0.5f, 0.5f);
+          float et[2];
+          if(!cast(tm, ty, et)) return false;
+          if(size(et) < size(e)) { dm = tm; dy = ty; e[0] = et[0]; e[1] = et[1]; moved = true; }
+        }
+        if(!moved) break;
+      }
+      custom_balance.push_back({p.paper, dm, dy});
+      print_cache.clear();
+    }
+    custom_fix_m = dm;
+    custom_fix_y = dy;
+    return true;
+  }
+
+  void build_custom(const CustomStock &c, Lut &lut)
+  {
+    const int w = static_cast<int>(lut.width);
+    const float *in = reinterpret_cast<const float *>(filmsim_src.texels.data());
+    float *out = reinterpret_cast<float *>(lut.texels.data());
+    auto at = [w](int stock, int row, int x, int ch) { return ((stock * 3 + row) * w + x) * 4 + ch; };
+    const int a = c.base, b = c.mix;
+    const bool mix = b >= 0 && c.amount > 0.0f;
+    const float t = mix ? c.amount : 0.0f;
+    auto blend = [&](float va, float vb) {
+      if(!mix) return va;
+      // a gap in either film's data (NaN: no light there) is the nearer film's
+      if(std::isnan(va) || std::isnan(vb)) return t >= 0.5f ? vb : va;
+      return va + (vb - va) * t;
+    };
+    // [v] (n texels, 5 nm apart) moved [shift] nm and stretched [stretch] about its peak:
+    // the value at x is the one that was at peak + (x - peak - shift) / stretch. Gaps (NaN)
+    // stay gaps where the value comes from one.
+    auto warp = [](const std::vector<float> &v, float shift, float stretch) {
+      const int n = static_cast<int>(v.size());
+      if(shift == 0.0f && stretch == 1.0f) return v;
+      int peak = 0;
+      for(int x = 1; x < n; x++)
+        if(!std::isnan(v[x]) && (std::isnan(v[peak]) || v[x] > v[peak])) peak = x;
+      std::vector<float> o(n);
+      for(int x = 0; x < n; x++)
+      {
+        const float s = static_cast<float>(peak) + (static_cast<float>(x - peak) - shift / 5.0f) / stretch;
+        const int i = static_cast<int>(std::floor(s));
+        const float f = s - static_cast<float>(i);
+        auto get = [&](int k) { return k >= 0 && k < n ? v[k] : 0.0f; };
+        const float v0 = get(i), v1 = get(i + 1);
+        if(std::isnan(v0) && std::isnan(v1)) o[x] = v0;
+        else if(std::isnan(v0)) o[x] = f >= 0.5f ? v1 : v0;
+        else if(std::isnan(v1)) o[x] = f < 0.5f ? v0 : v1;
+        else o[x] = v0 + (v1 - v0) * f;
+      }
+      return o;
+    };
+
+    // sensitivity: blended in linear light (log10 stored, NaN for none), moved and stretched
+    // along the spectrum (texel x is 380 + 5x nm), each layer then scaled back to its total
+    // before (the blend's totals are the films' blended, so their fitted balances blend too)
+    constexpr int kBands = 36;     // n_expose_bands: 380 .. 730 nm at even x
+    constexpr int kSpan = kBands * 2 - 1;
+    for(int ch = 0; ch < 3; ch++)
+    {
+      std::vector<float> lin(kSpan);
+      double total = 0.0, now = 0.0;
+      for(int x = 0; x < kSpan; x++)
+      {
+        const float va = in[at(a, 0, x, ch)];
+        const float la = std::isnan(va) ? 0.0f : std::pow(10.0f, va);
+        float l = la;
+        if(mix)
+        {
+          const float vb = in[at(b, 0, x, ch)];
+          const float lb = std::isnan(vb) ? 0.0f : std::pow(10.0f, vb);
+          l = la + (lb - la) * t;
+        }
+        lin[x] = l;
+        if(x % 2 == 0) total += l;
+      }
+      const std::vector<float> moved = warp(lin, c.shift[ch], c.width[ch]);
+      for(int x = 0; x < kSpan; x += 2) now += moved[x];
+      const float k = now > 0.0 && total > 0.0 ? static_cast<float>(total / now) : 1.0f;
+      for(int x = 0; x < kSpan; x++)
+      {
+        const float l = moved[x] * k;
+        out[at(a, 0, x, ch)] = l > 1e-12f ? std::log10(l) : std::numeric_limits<float>::quiet_NaN();
+      }
+    }
+    // dye density: blended where both films have it, then each dye moved and stretched, and
+    // the base's own density (alpha: a negative's orange mask) scaled
+    if(mix)
+      for(int x = 0; x < w; x++)
+        for(int ch = 0; ch < 4; ch++) out[at(a, 1, x, ch)] = blend(in[at(a, 1, x, ch)], in[at(b, 1, x, ch)]);
+    constexpr int kDyeSpan = 81; // 380 .. 780 nm
+    for(int ch = 0; ch < 3; ch++)
+    {
+      std::vector<float> v(kDyeSpan);
+      for(int x = 0; x < kDyeSpan; x++) v[x] = out[at(a, 1, x, ch)];
+      const std::vector<float> o = warp(v, c.dye_shift[ch], c.dye_width[ch]);
+      for(int x = 0; x < kDyeSpan; x++) out[at(a, 1, x, ch)] = o[x];
+    }
+    if(c.mask != 1.0f)
+      for(int x = 0; x < kDyeSpan; x++) out[at(a, 1, x, 3)] *= c.mask;
+    // density model: curve layers, dmax, couplers, grain, halation, reference light; the
+    // positive flag (x 12 alpha) stays the base's
+    if(mix)
+      for(int x = 0; x <= 22; x++)
+        for(int ch = 0; ch < 4; ch++)
+          if(!(x == 12 && ch == 3)) out[at(a, 2, x, ch)] = blend(in[at(a, 2, x, ch)], in[at(b, 2, x, ch)]);
+    // the curve: three emulsions per layer (centre, amplitude, 1/sigma at x = 4l + 0, 1, 2),
+    // the reference's density model. Fast to slow by centre (the fast one works at the least
+    // light: the toe), as the reference orders them.
+    for(int ch = 0; ch < 3; ch++)
+    {
+      float cen[3], amp[3], sig[3];
+      for(int l = 0; l < 3; l++)
+      {
+        cen[l] = out[at(a, 2, 4 * l + 0, ch)];
+        amp[l] = out[at(a, 2, 4 * l + 1, ch)];
+        sig[l] = 1.0f / std::max(out[at(a, 2, 4 * l + 2, ch)], 1e-4f);
+      }
+      int order[3] = {0, 1, 2};
+      std::sort(order, order + 3, [&](int i, int j) { return cen[i] < cen[j]; });
+      // contrast about log exposure 0 (the reference's gamma morph does the same)
+      const float g = c.contrast[ch];
+      for(int l = 0; l < 3; l++) { cen[l] /= g; sig[l] /= g; }
+      // latitude: the emulsions' centres apart about their middle
+      const float mid = (cen[0] + cen[1] + cen[2]) / 3.0f;
+      for(int l = 0; l < 3; l++) cen[l] = mid + (cen[l] - mid) * c.latitude;
+      sig[order[0]] *= c.toe;
+      sig[order[2]] *= c.shoulder;
+      for(int l = 0; l < 3; l++)
+      {
+        amp[l] *= c.dmax;
+        cen[l] -= c.speed[ch]; // faster: the same density at less light
+        out[at(a, 2, 4 * l + 0, ch)] = cen[l];
+        out[at(a, 2, 4 * l + 1, ch)] = amp[l];
+        out[at(a, 2, 4 * l + 2, ch)] = 1.0f / std::max(sig[l], 1e-3f);
+      }
+      out[at(a, 2, 12, ch)] *= c.dmax;
+    }
+    // couplers: column k is layer k's inhibitors (on red, green, blue); its scale rides in the
+    // column's alpha (0: as it comes) and works as cp amt does, on the inhibition alone, not on
+    // the neutral curve the film was measured with (the reference keeps that too)
+    for(int k = 0; k < 3; k++)
+      out[at(a, 2, 13 + k, 3)] = c.coupler[k] == 1.0f ? 0.0f : std::max(c.coupler[k], 1e-4f);
+    for(int x = 16; x <= 18; x++)
+      for(int ch = 0; ch < 3; ch++) out[at(a, 2, x, ch)] *= c.grain;
+    for(int ch = 0; ch < 3; ch++) out[at(a, 2, 20, ch)] *= c.halation;
+  }
+
   bool pick_device(std::string &error)
   {
     uint32_t count = 0;
@@ -797,7 +1082,13 @@ struct FilmEngine::Impl
     set0_info.pBindings = uniforms;
     VK_TRY(vkCreateDescriptorSetLayout(device, &set0_info, nullptr, &set0), "vkCreateDescriptorSetLayout");
 
-    for(int k = 0; k < kKernelCount; k++)
+    for(int k = 0; k < kEncode16; k++)
+      if(!create_pipeline(static_cast<Kernel>(k), error)) return false;
+    return true;
+  }
+
+  bool create_pipeline(Kernel k, std::string &error)
+  {
     {
       const KernelSpec &spec = kKernels[k];
       const ShaderBlob *blob = find_shader(info.safe_shaders ? (std::string(spec.name) + "_safe").c_str() : spec.name);
@@ -1004,14 +1295,16 @@ struct FilmEngine::Impl
 
   // The scanner (finish.comp): its softness, sharpening on luminance, black and white points;
   // nothing at all while they are at rest.
-  int scanner_finish(Graph &g, int input, uint32_t w, uint32_t h, const Stages &s)
+  int scanner_finish(Graph &g, int input, uint32_t w, uint32_t h, const Stages &s, bool apply_levels = true)
   {
     const bool soft = s.scan_blur > 0.05f, sharp = s.scan_sharp > 0.0f;
-    const bool levels = s.black > 0.0f || std::abs(s.white - 1.0f) > 1e-4f;
+    const float blk = apply_levels ? s.black : 0.0f;
+    const float wht = apply_levels ? std::max(s.white, s.black + 0.05f) : 1.0f;
+    const bool levels = blk > 0.0f || std::abs(wht - 1.0f) > 1e-4f;
     if(!soft && !sharp && !levels) return input;
     const int base = soft ? g.blur(input, s.scan_blur, false) : input;
     const int wide = sharp ? g.blur(base, s.scan_radius, false) : base;
-    struct { float sharpen, black, white, pad; } push{s.scan_sharp, s.black, std::max(s.white, s.black + 0.05f), 0};
+    struct { float sharpen, black, white, pad; } push{s.scan_sharp, blk, wht, 0};
     const int out = g.image(w, h);
     g.pixels(kFinish, {img(base), img(wide), img(out)}, out, push);
     note("扫描", "扫描仪", "柔化 %.1f px · 锐化 %.2f（半径 %.1f px）· 黑点 %.3f · 白点 %.2f",
@@ -1265,6 +1558,8 @@ struct FilmEngine::Impl
       push.wb_white[3] = raw.white;
       push.m = rows(raw.camera_to_rec2020);
       push.m.row0[3] = std::exp2(options.exposure_ev);
+      push.m.row1[3] = std::exp2(std::clamp(options.stages.clip_ev, 0.0f, 4.0f));
+      if(options.stages.clip_ev > 0.0f) note("RAW", "过曝光源补偿", "%+.1f EV", options.stages.clip_ev);
       std::memcpy(push.cfa, raw.cfa_colour, sizeof(push.cfa));
       const bool map = !raw.gain_map.empty();
       push.map[0] = raw.map_origin[0];
@@ -1384,7 +1679,7 @@ struct FilmEngine::Impl
         // Scaling the signal by k scales the noise variance s x + o into k s x + k^2 o.
         const float kappa2 = kappa * kappa;
         frames /= noise_gain;
-        note("降噪", "RAW 降噪 (vkdt)", "强度 %.2f，σ 刻度 κ %.1f，合并等效帧 %.2f，信号增益 %.2f", raw_nr, kappa,
+        note("降噪", "RAW 小波降噪", "强度 %.2f，σ 刻度 κ %.1f，合并等效帧 %.2f，信号增益 %.2f", raw_nr, kappa,
              frames * noise_gain, noise_gain);
         note("降噪", "使用的噪声模型 (s o)", "%.4g %.4g", s, o);
         const int denoised = raw_denoise(g, sensor, raw.width, raw.height, push.black, push.wb_white[3], raw.cfa_colour,
@@ -1424,8 +1719,8 @@ struct FilmEngine::Impl
     // and for the viewfinder's frames (the camera is asked for a plain sRGB curve, so
     // they are scene light too): the viewfinder then shows what the shot will be.
     int developed = scene;
-    // a finished picture (an import) without film: as it came, no tone curve over it
-    int mode = options.stages.display && source.rgba8 ? 0 : 1;
+    // a finished picture (or preview LUT strip) without film: keep display space without double ACES
+    int mode = options.stages.display && !source.raw ? 0 : 1;
     if(options.stages.film)
     {
       developed = develop_film(g, params, scene, w, h);
@@ -1439,7 +1734,8 @@ struct FilmEngine::Impl
     }
     if(options.calibrate) mode = 3;
 
-    output = g.image(w, h, kByte);
+    const bool deep = options.deep && !options.calibrate;
+    output = g.image(w, h, deep ? kWord : kByte);
     struct
     {
       Rows m;
@@ -1452,7 +1748,28 @@ struct FilmEngine::Impl
               options.stages.film && options.stages.gamut && !options.calibrate ? 1.0f : 0.0f},
              {}};
     static_assert(sizeof(encode) == 112, "encode push constants");
-    if(mode == 2) std::memcpy(encode.scan, scan_cal, sizeof(scan_cal));
+    if(mode == 2)
+    {
+      std::memcpy(encode.scan, scan_cal, sizeof(scan_cal));
+      // Apply black/white point in positive space AFTER negative inversion (finish.comp runs pre-inversion).
+      if(options.stages.black > 0.0f || std::abs(options.stages.white - 1.0f) > 1e-4f)
+      {
+        const float b_lin = std::pow(std::clamp(options.stages.black, 0.0f, 0.90f), 2.2f);
+        const float w_lin = std::pow(std::max(options.stages.white, options.stages.black + 0.05f), 2.2f);
+        const float span = std::max(w_lin - b_lin, 1e-3f);
+        for(int c = 0; c < 3; c++)
+        {
+          const float base = std::clamp(std::exp2(encode.scan[2][c]), 1e-5f, 0.95f);
+          const float base_eff = std::clamp(base + b_lin * (1.0f - base) / 0.18f, 1e-5f, 0.95f);
+          const float scale = 1.0f / ((1.0f - base) * span);
+          const float k = scale / (1.0f + scale * base_eff);
+          encode.scan[0][c] += encode.scan[1][c] * std::log2(std::max(k, 1e-5f));
+          encode.scan[2][c] = std::log2(std::clamp(base_eff * k, 1e-5f, 0.99f));
+        }
+      }
+      note("冲洗曝光", "直接扫描校准", "中灰 %.2f/%.2f/%.2f，斜率 %.3f/%.3f/%.3f，片基 %.2f/%.2f/%.2f 档", scan_cal[0][0], scan_cal[0][1],
+           scan_cal[0][2], scan_cal[1][0], scan_cal[1][1], scan_cal[1][2], scan_cal[2][0], scan_cal[2][1], scan_cal[2][2]);
+    }
     // a print or a slide: its own base white, its deepest density black (see calibrate_print)
     if(mode == 0 && (print_m != 1.0f || print_q != 0.0f))
     {
@@ -1460,8 +1777,18 @@ struct FilmEngine::Impl
       encode.scan[0][1] = print_m;
       encode.scan[0][2] = 1.0f;
     }
-    if(options.stages.film) developed = scanner_finish(g, developed, w, h, options.stages);
-    g.pixels(kEncode, {img(developed), img(output), kCreative}, output, encode);
+    if(options.stages.film) developed = scanner_finish(g, developed, w, h, options.stages, mode != 2);
+    if(deep)
+    {
+      struct
+      {
+        decltype(encode) base;
+        float wide[4];
+      } push16{encode, {static_cast<float>(options.deep_space), 0.0f, 0.0f, 0.0f}};
+      static_assert(sizeof(push16) == 128, "encode16 push constants");
+      g.pixels(kEncode16, {img(developed), img(output), kCreative}, output, push16);
+    }
+    else g.pixels(kEncode, {img(developed), img(output), kCreative}, output, encode);
     return g;
   }
 
@@ -1469,7 +1796,8 @@ struct FilmEngine::Impl
   // source itself in linear light (transfer decoded first, as everything after the door
   // is linear). Fills decode.comp's tone constants; returns an exposure gain that moves
   // the frame's centre-weighted log-average part of the way to a typical key.
-  float choose_restore(const SourceImage &src, float strength, float tone[4], float tone2[4])
+  float choose_restore(const SourceImage &src, float strength, float tone[4], float tone2[4],
+                       bool quiet = false, float *white_out = nullptr)
   {
     static float eotf[256];
     static bool ready = false;
@@ -1515,6 +1843,8 @@ struct FilmEngine::Impl
     const float key = weight_sum > 0 ? static_cast<float>(std::exp(log_sum / weight_sum)) : 0.18f;
     const float placed = 0.18f * std::pow(key / 0.18f, slope); // the key after the slope
     const float ev = strength * std::clamp(0.5f * std::log2(0.12f / std::max(placed, 1e-4f)), -0.75f, 0.75f);
+    if(white_out) *white_out = white;
+    if(quiet) return std::exp2(ev);
     note("场景还原", "强度", "%.2f", strength);
     note("场景还原", "画面亮度 key（线性）", "%.4f → %.4f", key, placed);
     note("场景还原", "过曝比例", "%.2f%%", clip * 100.0f);
@@ -1524,25 +1854,32 @@ struct FilmEngine::Impl
   }
 
   // The exposure fusion's synthetic exposures at `strength` (0..1): the dark one brings
-  // the brightest 0.5% of the frame (its luminance at the develop's exposure) down to 0.9,
-  // the bright one opens the shadows by up to 3 stops (HDR+ uses about 2); mid grey is
-  // kept where it was.
+  // the brightest 0.5% of the frame (its luminance at the develop's exposure) down toward
+  // 1.4 without capping highlight headroom, the bright one opens the shadows by up to 3 stops
+  // (HDR+ uses about 2); mid grey is kept where it was.
   void choose_tone(const RawImage *raw, float exposure_ev, float strength)
   {
     float high = 0.0f;
     if(raw) high = raw_luminance_quantile(*raw, 0.995f) * std::exp2(exposure_ev);
-    const float dark = high > 0.9f ? std::max(1.0f / 16.0f, std::pow(0.9f / high, strength)) : 1.0f;
+    const float dark = high > 1.4f ? std::max(1.0f / 16.0f, std::pow(1.4f / high, strength)) : 1.0f;
     const float bright = std::exp2(3.0f * strength);
     tone_exposure[0] = dark;
     tone_exposure[1] = 1.0f;
     tone_exposure[2] = bright;
     // What the fusion makes of an even mid-grey area, so it can be put back at 0.18.
-    float sum = 0.0f, wsum = 0.0f;
-    for(float e : tone_exposure)
+    float iv[3], ev[3];
+    float m = -1e30f;
+    for(int k = 0; k < 3; k++)
     {
-      const float i = std::pow(std::clamp(0.18f * e, 0.0f, 1.0f), 1.0f / 2.2f);
-      const float wt = std::exp(-12.5f * (i - 0.5f) * (i - 0.5f)) + 1e-6f;
-      sum += wt * i;
+      iv[k] = std::pow(std::max(0.18f * tone_exposure[k], 0.0f), 1.0f / 2.2f);
+      ev[k] = -12.5f * (iv[k] - 0.5f) * (iv[k] - 0.5f);
+      if(ev[k] > m) m = ev[k];
+    }
+    float sum = 0.0f, wsum = 0.0f;
+    for(int k = 0; k < 3; k++)
+    {
+      const float wt = std::exp(ev[k] - m);
+      sum += wt * iv[k];
       wsum += wt;
     }
     tone_norm = 0.18f / std::pow(sum / wsum, 2.2f);
@@ -1583,6 +1920,14 @@ struct FilmEngine::Impl
       std::memcpy(&out[static_cast<size_t>(y) * w * 4], &result.rgba8[(static_cast<size_t>(iy0 + y) * result.width + ix0) * 4],
                   static_cast<size_t>(w) * 4);
     result.rgba8 = std::move(out);
+    if(!result.rgb16.empty())
+    {
+      std::vector<uint16_t> deep_out(static_cast<size_t>(w) * h * 3);
+      for(int y = 0; y < h; y++)
+        std::memcpy(&deep_out[static_cast<size_t>(y) * w * 3],
+                    &result.rgb16[(static_cast<size_t>(iy0 + y) * result.width + ix0) * 3], static_cast<size_t>(w) * 6);
+      result.rgb16 = std::move(deep_out);
+    }
     result.width = w;
     result.height = h;
   }
@@ -1627,18 +1972,45 @@ struct FilmEngine::Impl
       const float *m = r.camera_to_rec2020;
       float scale[3];
       for(int c = 0; c < 3; c++) scale[c] = r.wb[c] / std::max(r.white - r.black[c], 1.0f) / float(f * f);
+      const float clip_gain = std::exp2(std::clamp(options.stages.clip_ev, 0.0f, 4.0f));
+      if(options.stages.clip_ev > 0.0f) note("RAW", "过曝光源补偿", "%+.1f EV", options.stages.clip_ev);
       for(int y = 0; y < h; y++)
         for(int x = 0; x < w; x++)
         {
-          float v[3] = {0, 0, 0};
+          float v[3] = {0, 0, 0}, sat[3] = {0, 0, 0};
           for(int dy = 0; dy < f; dy++)
             for(int dx = 0; dx < f; dx++)
             {
               const uint16_t *s3 = &r.cfa[(static_cast<size_t>(y * f + dy) * r.width + x * f + dx) * 3];
               for(int c = 0; c < 3; c++) v[c] += std::max(float(s3[c]) - r.black[c], 0.0f);
             }
-          // balanced, held at white as the mosaic's develop holds it (blown highlights neutral)
-          for(int c = 0; c < 3; c++) v[c] = std::min(v[c] * scale[c], 1.0f);
+          for(int c = 0; c < 3; c++)
+          {
+            const float s = std::clamp(v[c] / std::max(r.white - r.black[c], 1.0f) / float(f * f), 0.0f, 1.0f);
+            sat[c] = s;
+            v[c] = s * r.wb[c];
+          }
+          const float max_sat = std::max(sat[0], std::max(sat[1], sat[2]));
+          if(max_sat > 0.95f)
+          {
+            const float hi = std::max(v[0], std::max(v[1], v[2]));
+            float t = std::clamp((max_sat - 0.95f) / 0.05f, 0.0f, 1.0f);
+            t = t * t * (3.0f - 2.0f * t);
+            for(int c = 0; c < 3; c++)
+            {
+              float ct = std::clamp((sat[c] - 0.92f) / 0.08f, 0.0f, 1.0f);
+              ct = ct * ct * (3.0f - 2.0f * ct);
+              const float w = std::max(ct, t * t);
+              v[c] = v[c] * (1.0f - w) + hi * w;
+            }
+          }
+          if(clip_gain > 1.0f && max_sat > 0.97f)
+          {
+            float tt = std::clamp((max_sat - 0.97f) / 0.03f, 0.0f, 1.0f);
+            tt = tt * tt * (3.0f - 2.0f * tt);
+            const float g = 1.0f + (clip_gain - 1.0f) * tt * tt;
+            for(int c = 0; c < 3; c++) v[c] *= g;
+          }
           float *o = &linear_buffer[(static_cast<size_t>(y) * w + x) * 4];
           for(int k = 0; k < 3; k++) o[k] = std::max(0.0f, m[k * 3] * v[0] + m[k * 3 + 1] * v[1] + m[k * 3 + 2] * v[2]);
         }
@@ -1805,7 +2177,15 @@ struct FilmEngine::Impl
         // Never below the exposure the frame was shot at: an averaging meter takes a bright
         // scene (white walls, sky in the middle) for mid grey and sinks the rest a stop; the
         // camera's own meter had judged that scene already. Lifting a dark frame stays.
-        const float ev = std::max(metered, 0.0f);
+        float ev = std::max(metered, 0.0f);
+        if(opts.stages.match_lift && ev > 0.0f)
+        {
+          // Single-flash RAW: cap automatic lift by highlight headroom so flash-lit subjects do not blow out.
+          const float high = raw_luminance_quantile(*src.raw, 0.995f) * std::exp2(opts.exposure_ev);
+          const float room = high > 0.0f ? std::log2(0.9f / high) : 3.0f;
+          note("冲洗曝光", "只提亮（闪光）", "想要 %+.2f EV，高光余量 %+.2f EV", ev, room);
+          ev = std::clamp(std::min(ev, room), 0.0f, 3.0f);
+        }
         opts.exposure_ev += ev;
         if(ev != metered)
           note("冲洗曝光", "原版曝光（中央重点）", "测光 %.4f → %+.2f EV，不低于拍摄曝光：%+.2f EV", mean, metered, ev);
@@ -1962,16 +2342,25 @@ struct FilmEngine::Impl
     ColourSpace output;
     bool slide;
     float m, q, ev;
+    float highlight; // the source's white in scene light (0: a RAW, the paper base is white)
   };
   std::vector<PrintCalibration> print_cache;
   float print_m = 1.0f;  // Y' = m Y + q: the base onto white, the deepest density onto black
   float print_q = 0.0f;
   float print_ev = 0.0f; // the paper exposure (a slide: the film's) that keeps mid grey there
 
-  bool calibrate_print(const FilmParams &base, ColourSpace output, bool slide, std::string &error)
+  bool calibrate_print(const FilmParams &given, ColourSpace output, bool slide, std::string &error, float highlight = 0.0f)
   {
+    // Measured at the neutral exposures: the user's 胶片曝光 / 印放曝光 go on top of the
+    // result (develop_source adds print_ev to them). Measured with them, the mid-grey search
+    // took each change of exposure straight back out again, until it ran into its limit
+    // (+2.5 EV), where the picture then jumped.
+    FilmParams base = given;
+    base.ev_film = 0.0f;
+    base.ev_paper = 0.0f;
     for(const PrintCalibration &c : print_cache)
-      if(c.output == output && c.slide == slide && std::memcmp(&c.params, &base, sizeof(FilmParams)) == 0)
+      if(c.output == output && c.slide == slide && std::abs(c.highlight - highlight) <= 0.02f * highlight &&
+         std::memcmp(&c.params, &base, sizeof(FilmParams)) == 0)
       {
         print_m = c.m;
         print_q = c.q;
@@ -2046,41 +2435,130 @@ struct FilmEngine::Impl
       return false;
     const float white = std::clamp(bare > 1e-6f ? with_base / bare : 1.0f, 0.3f, 1.0f);
     const float black = std::clamp(deepest, 0.0f, white * 0.5f);
-    const float m = (1.0f - kBlack) / std::max(white - black, 1e-4f);
-    const float q = kBlack - m * black;
-    // the exposure that prints mid grey there under the map: secant steps in stops
-    auto miss = [&](float y) { return std::log2(std::max(m * y + q, 1e-6f) / kMidGreyPrinted); };
-    float e0 = 0.0f, f0 = miss(mid);
-    float e1 = 0.25f, y1 = 0.0f;
-    if(!measure(kMidGrey, e1, base_full, y1)) return false;
-    float f1 = miss(y1);
-    for(int i = 0; i < 4 && std::abs(f1) > 0.005f && std::abs(f1 - f0) > 1e-5f; i++)
+    const float m_base = (1.0f - kBlack) / std::max(white - black, 1e-4f);
+    float m = m_base;
+    // An 8-bit source (a phone's JPEG) has no light above its own white: its 255 comes out of
+    // scene restore only a few stops over mid grey and prints well under the paper's white,
+    // the top of the histogram empty. Its white is put just under the display's instead (the
+    // black stays; mid grey is found again below). A RAW keeps the paper base as white.
+    if(highlight > 0.0f)
     {
-      const float e2 = std::clamp(e1 - f1 * (e1 - e0) / (f1 - f0), -1.5f, 2.5f);
-      float y2 = 0.0f;
-      if(!measure(kMidGrey, e2, base_full, y2)) return false;
-      e0 = e1; f0 = f1;
-      e1 = e2; f1 = miss(y2);
+      float top = 0.0f;
+      if(!measure(highlight, 0.0f, base_full, top)) return false;
+      m = std::max(m_base, (0.990f - kBlack) / std::max(top - black, 1e-4f));
+    }
+    float q = kBlack - m * black;
+    // A slide of the user's own (its curve or dyes moved) is exposed as the stock it was made
+    // from: a slide is not metered again for its own density, so a denser one comes out
+    // darker, as on the reference (which takes no print exposure for a slide at all). Its
+    // scanner's white and black are its own (above). Mid grey was found on the stock itself.
+    if(slide && custom_now.base >= 0 && custom_now.roots())
+    {
+      float ev = 0.0f;
+      if(!stock_slide_ev(given, output, highlight, ev, error)) return false;
+      if(highlight > 0.0f)
+      {
+        float top = 0.0f;
+        if(!measure(highlight, ev, base_full, top)) return false;
+        m = std::max(m_base, (0.990f - kBlack) / std::max(top - black, 1e-4f));
+        q = kBlack - m * black;
+      }
+      if(print_cache.size() >= 8) print_cache.erase(print_cache.begin());
+      print_cache.push_back({base, output, slide, m, q, ev, highlight});
+      print_m = m;
+      print_q = q;
+      print_ev = ev;
+      return true;
+    }
+    // the exposure that prints mid grey there under the map: secant steps in stops
+    auto solve_mid = [&](float &e_out) -> bool {
+      auto miss = [&](float y) { return std::log2(std::max(m * y + q, 1e-6f) / kMidGreyPrinted); };
+      float e0 = e_out, y0 = mid;
+      if(e0 != 0.0f && !measure(kMidGrey, e0, base_full, y0)) return false;
+      float f0 = miss(y0);
+      float e1 = e0 + 0.20f, y1 = 0.0f;
+      if(!measure(kMidGrey, e1, base_full, y1)) return false;
+      float f1 = miss(y1);
+      for(int i = 0; i < 4 && std::abs(f1) > 0.005f && std::abs(f1 - f0) > 1e-5f; i++)
+      {
+        const float e2 = std::clamp(e1 - f1 * (e1 - e0) / (f1 - f0), -1.5f, 2.5f);
+        float y2 = 0.0f;
+        if(!measure(kMidGrey, e2, base_full, y2)) return false;
+        e0 = e1; f0 = f1;
+        e1 = e2; f1 = miss(y2);
+      }
+      e_out = e1;
+      return true;
+    };
+    float e1 = 0.0f;
+    if(!solve_mid(e1)) return false;
+    // For 8-bit sources, re-anchor the white point at the solved exposure e1 so shifting ev_paper
+    // for mid-grey doesn't pull 255 down to ~242 and leave the top of the histogram empty.
+    if(highlight > 0.0f && std::abs(e1) > 0.02f)
+    {
+      float top = 0.0f;
+      if(!measure(highlight, e1, base_full, top)) return false;
+      m = std::max(m_base, (0.990f - kBlack) / std::max(top - black, 1e-4f));
+      q = kBlack - m * black;
+      if(!solve_mid(e1)) return false;
     }
     if(print_cache.size() >= 8) print_cache.erase(print_cache.begin());
-    print_cache.push_back({base, output, slide, m, q, e1});
+    print_cache.push_back({base, output, slide, m, q, e1, highlight});
     print_m = m;
     print_q = q;
     print_ev = e1;
     return true;
   }
+  // The stock's own slide exposure (calibrate_print's mid grey) for a slide of the user's own,
+  // found with the stock's rows put back for the while; kept per film made and setting.
+  struct SlideEv
+  {
+    CustomStock custom;
+    FilmParams params;
+    ColourSpace output;
+    float highlight, ev;
+  };
+  std::vector<SlideEv> slide_ev_cache;
+
+  bool stock_slide_ev(const FilmParams &given, ColourSpace output, float highlight, float &ev, std::string &error)
+  {
+    FilmParams base = given;
+    base.ev_film = 0.0f;
+    base.ev_paper = 0.0f;
+    for(const SlideEv &c : slide_ev_cache)
+      if(c.custom == custom_now && c.output == output && c.highlight == highlight &&
+         std::memcmp(&c.params, &base, sizeof(FilmParams)) == 0)
+      {
+        ev = c.ev;
+        return true;
+      }
+    const CustomStock made = custom_now;
+    if(!set_custom(CustomStock{}, error)) return false;
+    const bool ok = calibrate_print(given, output, true, error, highlight);
+    const float found = print_ev;
+    if(!set_custom(made, error) || !ok) return false;
+    if(slide_ev_cache.size() >= 8) slide_ev_cache.erase(slide_ev_cache.begin());
+    slide_ev_cache.push_back({made, base, output, highlight, found});
+    ev = found;
+    return true;
+  }
+
   std::vector<float> linear_buffer; // a linear DNG as scene light (develop's own source then)
   bool adapt_input = false; // this develop brings the scene to the film's white first
 
   bool calibrate_scan(const FilmParams &base, ColourSpace output, std::string &error)
   {
+    // Calibrate the scanner reference at neutral film exposure (ev_film = 0) so user's ev_film
+    // adjustments genuinely expose the negative brighter/darker instead of being cancelled out.
+    FilmParams ref = base;
+    ref.ev_film = 0.0f;
     for(const ScanCalibration &c : scan_cache)
-      if(c.output == output && std::memcmp(&c.params, &base, sizeof(FilmParams)) == 0)
+      if(c.output == output && std::memcmp(&c.params, &ref, sizeof(FilmParams)) == 0)
       {
         std::memcpy(scan_cal, c.cal, sizeof(scan_cal));
         return true;
       }
-    FilmParams p = base;
+    FilmParams p = ref;
     p.grain = 0;
     p.halation = 0;
     p.scat_amt = 0.0f;
@@ -2119,7 +2597,7 @@ struct FilmEngine::Impl
             sum[c] += result.rgba8[(static_cast<size_t>(y) * result.width + x) * 4 + c];
       for(int c = 0; c < 3; c++) level[k][c] = static_cast<float>(sum[c] / n / 255.0 * 20.0 - 16.0);
     }
-    ScanCalibration entry{base, output, {}};
+    ScanCalibration entry{ref, output, {}};
     for(int c = 0; c < 3; c++)
     {
       const float mid = level[1][c];
@@ -2147,6 +2625,8 @@ struct FilmEngine::Impl
       error = "8-bit output must be sRGB or Display P3";
       return false;
     }
+    const bool deep = options.deep && !options.calibrate;
+    if(deep && !pipelines[kEncode16].pipeline && !create_pipeline(kEncode16, error)) return false;
     const uint32_t long_edge = static_cast<uint32_t>(std::max(source.width, source.height));
     const uint32_t cap = std::min<uint32_t>(std::max(16, options.max_long_edge), limits.maxImageDimension2D);
     if(static_cast<uint32_t>(std::max(source.width, source.height)) > limits.maxImageDimension2D)
@@ -2161,7 +2641,7 @@ struct FilmEngine::Impl
     const bool scanning = options.stages.film && !options.stages.print;
     FilmParams base = raw_params;
     if(scanning) base.process = kProcessScanNegative;
-    FilmParams params = resolve_auto_balance(base);
+    FilmParams params = resolve_balance(base);
     // Grain at the reference spektrafilm's level: measured on flat greys (Portra 400, 4000 px),
     // filmsim's own grain is about a third as strong and coarser. "size" and "grain amt" 1
     // stay the user's neutral, these factors put that neutral where the reference is.
@@ -2191,8 +2671,36 @@ struct FilmEngine::Impl
       print_ev = 0.0f;
       // a print, or a slide scanned as it is: both are seen against their own base
       const bool slide = scanning && is_positive_film(params.film);
-      if((printing || slide) && !calibrate_print(base, options.output, slide, error)) return false;
+      float highlight = 0.0f;
+      if(source.rgba8 && (printing || slide) && options.stages.white_expand)
+      {
+        // the source's 1.0 after scene restore and the frame's exposure, against a 0.184 mid grey
+        float white = 1.0f, gain = 1.0f, t[4], t2[4];
+        if(options.stages.restore > 0.0f)
+        {
+          const float g = choose_restore(source, std::min(options.stages.restore, 1.0f), t, t2, true, &white);
+          if(options.stages.meter) gain = g;
+        }
+        highlight = std::clamp(white * gain * std::exp2(options.exposure_ev) * (0.184f / 0.18f), 0.184f * 4.0f, 0.184f * 32.0f);
+        note("相纸", "白点（8 位原图的白）", "%+.2f EV（中灰之上）", std::log2(highlight / 0.184f));
+      }
+      if((printing || slide) && !calibrate_print(base, options.output, slide, error, highlight)) return false;
       (slide ? params.ev_film : params.ev_paper) += print_ev;
+      if(printing || slide)
+      {
+        if(!options.stages.white_expand)
+        {
+          // 原始白位: retain calibrated print/slide exposure while bypassing the output
+          // reference-white/black expansion so paper/film base keeps its raw physical white.
+          print_m = 1.0f;
+          print_q = 0.0f;
+          note("扫描", "白位", "原始白位（保留胶片/相纸物理白位）");
+        }
+        else
+        {
+          note("扫描", "白位", "完整扩展（参考白位扩展至输出白点，m=%.3f）", print_m);
+        }
+      }
     }
     params.enlarge = 0;
     params.input_colour = 0;
@@ -2283,7 +2791,7 @@ struct FilmEngine::Impl
                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, error);
     if(ok) ok = take_buffer(cached_staging, staging, map_offset + map_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, error);
     if(ok)
-      ok = take_buffer(cached_readback, readback, static_cast<VkDeviceSize>(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      ok = take_buffer(cached_readback, readback, static_cast<VkDeviceSize>(w) * h * (deep ? 8 : 4), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                        error);
     if(ok)
       ok = create_buffer(offsets, std::max<size_t>(16, alignment.offsets.size() * sizeof(int32_t)),
@@ -2404,8 +2912,30 @@ struct FilmEngine::Impl
     {
       result.width = static_cast<int>(w);
       result.height = static_cast<int>(h);
-      result.rgba8.assign(static_cast<const uint8_t *>(readback.mapped),
-                          static_cast<const uint8_t *>(readback.mapped) + static_cast<size_t>(w) * h * 4);
+      const size_t pixels = static_cast<size_t>(w) * h;
+      if(deep)
+      {
+        const uint16_t *px = static_cast<const uint16_t *>(readback.mapped);
+        result.rgb16.resize(pixels * 3);
+        result.rgba8.resize(pixels * 4);
+        for(size_t i = 0; i < pixels; i++)
+        {
+          for(int ch = 0; ch < 3; ch++)
+          {
+            const uint16_t v = px[i * 4 + ch];
+            result.rgb16[i * 3 + ch] = v;
+            result.rgba8[i * 4 + ch] = static_cast<uint8_t>((v + 128u) / 257u);
+          }
+          result.rgba8[i * 4 + 3] = 255;
+        }
+      }
+      else
+      {
+        result.rgb16.clear();
+        result.rgb16.shrink_to_fit();
+        result.rgba8.assign(static_cast<const uint8_t *>(readback.mapped),
+                            static_cast<const uint8_t *>(readback.mapped) + pixels * 4);
+      }
       result.passes = static_cast<int>(n_passes);
       result.gpu_ms = 0.0;
       const uint32_t stamped = static_cast<uint32_t>(std::min<size_t>(n_passes + 1, kMaxQueries));
@@ -2553,7 +3083,7 @@ bool parse_lut(const uint8_t *data, size_t size, Lut &out, std::string &error)
   std::memcpy(&header, data, sizeof(header));
   if(header.magic != 1234 || header.version != 2)
   {
-    error = "not a vkdt v2 lut file";
+    error = "invalid spectral lut header";
     return false;
   }
   if(header.datatype > 1 || header.channels < 1 || header.channels > 4)
@@ -2730,6 +3260,8 @@ std::unique_ptr<FilmEngine> FilmEngine::create(const Lut &filmsim, const Lut &sp
 bool FilmEngine::develop(const SourceImage &source, const FilmParams &params, const DevelopOptions &options,
                          DevelopResult &result, std::string &error)
 {
+  if(!impl_->set_custom(options.stages.custom, error)) return false;
+  if(!impl_->balance_custom(params, options, error)) return false;
   return impl_->develop(source, params, options, result, error);
 }
 
@@ -2774,6 +3306,15 @@ bool FilmEngine::bake_preview_lut(const FilmParams &params, int size, ColourSpac
   options.max_long_edge = size * size;
   options.output = output;
   options.stages = stages;
+  // Spatial / RAW-clip passes must not run on a stacked 3D LUT strip (size x size^2):
+  // diffusion bloom and scanner unsharp mask bleed bright G=1 (row size-1) across slice
+  // boundaries into dark G=0 shadows (row 0 of the next B slice), tinting viewfinder shadows green.
+  options.stages.diffusion = 0;
+  options.stages.diff_amount = 0.0f;
+  options.stages.scan_blur = 0.0f;
+  options.stages.scan_sharp = 0.0f;
+  options.stages.grain_blur = 0.0f;
+  options.stages.clip_ev = 0.0f;
   DevelopResult result;
   if(!develop(source, p, options, result, error)) return false;
   rgba = std::move(result.rgba8);

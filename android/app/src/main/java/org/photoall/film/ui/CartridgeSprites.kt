@@ -42,18 +42,21 @@ object CartridgeSprites {
     private const val AXIS = 0.36f
     private const val FOOT = 0.93f
     private const val SPAN = 0.8f
-    private const val VERSION = 3 // a new model: new pictures
+    private const val VERSION = 4 // a new model or label: new pictures (4: the band name fitted)
     private const val YAW_STEP = 0.0873f // 5 degrees
 
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
-    private val cache = object : LruCache<String, Bitmap>(48 * 1024 * 1024) {
+    private val cache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.byteCount
     }
     private var web: WebView? = null
-    private var host: Activity? = null
+    private var hostRef: java.lang.ref.WeakReference<Activity>? = null
     private var ready = false
     private var dir: File? = null
+    private val idleDestroy = Runnable {
+        if (queue.isEmpty() && busy == null) teardownWeb()
+    }
     private class Req(val key: String, val json: String, val px: Int)
     private val queue = ArrayDeque<Req>()
     private val queued = HashSet<String>()
@@ -62,16 +65,22 @@ object CartridgeSprites {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val shade = Paint(Paint.ANTI_ALIAS_FLAG)
 
-    /** Puts the renderer in [activity]'s window (call from each screen that shows cartridges, on resume). */
-    @SuppressLint("SetJavaScriptEnabled")
+    /** Registers [activity] as renderer host lazily (WebView only spins up on a real cache miss). */
     fun attach(activity: Activity) {
-        if (host === activity && web != null) return
         dir = File(activity.cacheDir, "cart3d").apply { mkdirs() }
-        web?.let { old -> (old.parent as? ViewGroup)?.removeView(old); old.destroy() }
+        val prev = hostRef?.get()
+        if (prev !== activity) {
+            teardownWeb()
+            hostRef = java.lang.ref.WeakReference(activity)
+        }
+        if (queue.isNotEmpty()) pump()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun ensureWeb(): WebView? {
+        web?.let { return it }
+        val activity = hostRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed } ?: return null
         ready = false
-        busy?.let { queue.addFirst(it) }
-        busy = null
-        host = activity
         val w = WebView(activity)
         w.setBackgroundColor(Color.TRANSPARENT)
         w.settings.javaScriptEnabled = true
@@ -87,15 +96,32 @@ object CartridgeSprites {
         w.alpha = 0f
         (activity.window.decorView as ViewGroup).addView(w, FrameLayout.LayoutParams(1, 1))
         web = w
+        return w
     }
 
-    /** The screen that held the renderer is going: let it go with it. */
-    fun detach(activity: Activity) {
-        if (host !== activity) return
-        web?.let { (it.parent as? ViewGroup)?.removeView(it); it.destroy() }
-        web = null; host = null; ready = false
+    private fun teardownWeb() {
+        main.removeCallbacks(idleDestroy)
+        web?.let { w ->
+            runCatching {
+                w.stopLoading()
+                w.loadUrl("about:blank")
+                w.removeJavascriptInterface("AndroidCart")
+                (w.parent as? ViewGroup)?.removeView(w)
+                w.destroy()
+            }
+        }
+        web = null
+        ready = false
         busy?.let { queue.addFirst(it) }
         busy = null
+    }
+
+    /** The screen that held the renderer is going: release WebView and any pending UI callbacks. */
+    fun detach(activity: Activity) {
+        waiters.clear()
+        if (hostRef?.get() !== activity) return
+        teardownWeb()
+        hostRef = null
     }
 
     private class Bridge {
@@ -122,8 +148,14 @@ object CartridgeSprites {
     }
 
     private fun pump() {
-        val w = web ?: return
-        if (!ready || busy != null) return
+        main.removeCallbacks(idleDestroy)
+        if (busy != null) return
+        if (queue.isEmpty()) {
+            if (web != null) main.postDelayed(idleDestroy, 3200L)
+            return
+        }
+        val w = ensureWeb() ?: return
+        if (!ready) return
         val r = queue.removeFirstOrNull() ?: return
         busy = r
         started = android.os.SystemClock.uptimeMillis()
@@ -144,7 +176,11 @@ object CartridgeSprites {
         return b
     }
 
-    private fun key(name: String, px: Int, yawStep: Int, leaderStep: Int) = "$name|$px|$yawStep|$leaderStep"
+    private fun key(name: String, px: Int, yawStep: Int, leaderStep: Int): String {
+        // a made film's label can change under the same name: its picture goes by the label too
+        val label = org.photoall.film.settings.FilmLab.of(name)?.let { f -> "#" + Integer.toHexString("${f.name}|${f.iso}|${f.colour}|${f.band}|${f.ink}".hashCode()) } ?: ""
+        return "$name$label|$px|$yawStep|$leaderStep"
+    }
 
     /**
      * The picture of [name]'s cartridge, [px] high, turned [yaw] radians, [leader] mm of film
@@ -156,6 +192,16 @@ object CartridgeSprites {
         val ls = (leader / 2f).roundToInt()
         val k = key(name, px, ys, ls)
         cache.get(k)?.let { return it }
+        // Fast synchronous disk-cache hit (~1-2ms): avoids flashing flat low-res fallback when the high-res PNG is already cached.
+        val cachedFile = dir?.let { File(it, file(k)) }
+        if (cachedFile != null && cachedFile.exists()) {
+            val bmp = runCatching { BitmapFactory.decodeFile(cachedFile.path) }.getOrNull()
+            if (bmp != null) {
+                cache.put(k, bmp)
+                queued.remove(k)
+                return bmp
+            }
+        }
         request(k, name, px, ys, ls, onReady, urgent)
         // meanwhile the nearest turn of the same picture
         for (d in 1..8) for (s in intArrayOf(-1, 1)) cache.get(key(name, px, ys + s * d, ls))?.let { return it }
@@ -197,6 +243,14 @@ object CartridgeSprites {
         pump()
     }
 
+    /** Asks for one picture ahead of time ([h] high, turned [yaw]), so drawing it later finds it. */
+    fun warm(name: String, h: Float, yaw: Float, leader: Float = 0f) { get(name, bucket(h / SPAN), yaw, leader, null) }
+
+    /** Ensures disk cache directory is initialized even before attach(), so cached PNGs hit on Frame 0. */
+    fun ensureDir(context: android.content.Context) {
+        if (dir == null) dir = File(context.cacheDir, "cart3d").apply { mkdirs() }
+    }
+
     /** Asks for the turns either side of rest ahead of time, so turning the phone finds them ready. */
     fun prefetch(name: String, h: Float, leader: Float, maxYaw: Float = 0.7f) {
         val px = bucket(h / SPAN)
@@ -213,8 +267,9 @@ object CartridgeSprites {
      * [leader] is film out in cartridge widths, as [Cartridge3D] takes it. Main thread.
      */
     fun draw(c: Canvas, cx: Float, base: Float, h: Float, name: String, yaw: Float = 0f, leader: Float = 0f,
-             shadow: Float = 1f, onReady: () -> Unit): Boolean {
-        val bmp = get(name, bucket(h / SPAN), yaw, leader * 25f, onReady)
+             shadow: Float = 1f, sizeFor: Float = h, onReady: () -> Unit): Boolean {
+        // [sizeFor]: the height the picture is made for, so one growing a little keeps its picture
+        val bmp = get(name, bucket(sizeFor / SPAN), yaw, leader * 25f, onReady)
         if (bmp == null) {
             Cartridge3D.draw(c, cx, base, h, name, yaw = yaw, leader = leader, shadow = shadow)
             return false
@@ -230,9 +285,20 @@ object CartridgeSprites {
      */
     val onScreen = ThreadLocal<(() -> Unit)?>()
 
-    /** As [draw], off the main thread (an export): waits for the picture, up to a few seconds. */
-    fun drawWaiting(c: Canvas, cx: Float, base: Float, h: Float, name: String, yaw: Float = 0f, leader: Float = 0f, shadow: Float = 1f) {
-        val px = bucket(h / SPAN)
+    /** As [draw], off the main thread (an export): waits for the picture, up to [maxWaitMs] (or default). */
+    fun drawWaiting(
+        c: Canvas,
+        cx: Float,
+        base: Float,
+        h: Float,
+        name: String,
+        yaw: Float = 0f,
+        leader: Float = 0f,
+        shadow: Float = 1f,
+        maxPx: Int = 2048,
+        maxWaitMs: Long = -1L,
+    ) {
+        val px = min(bucket(h / SPAN), maxPx)
         val mm = leader * 25f
         val exact = key(name, px, (yaw / YAW_STEP).roundToInt(), (mm / 2f).roundToInt())
         val again = onScreen.get()
@@ -245,17 +311,29 @@ object CartridgeSprites {
             return
         }
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            val latch = CountDownLatch(1)
-            main.post {
-                val onDisk = dir?.let { File(it, file(exact)).exists() } == true
-                when {
-                    cache.get(exact) != null -> latch.countDown()
-                    web == null && !onDisk -> latch.countDown() // nothing can draw it now: the flat one will do
-                    else -> get(name, px, yaw, mm, { latch.countDown() }, urgent = true)
+            // Fast synchronous disk-cache check right on the worker thread (0ms main-thread wait!)
+            var cached = cache.get(exact)
+            if (cached == null) {
+                val f = dir?.let { File(it, file(exact)) }
+                if (f != null && f.exists()) {
+                    cached = runCatching { BitmapFactory.decodeFile(f.path) }.getOrNull()
+                    if (cached != null) cache.put(exact, cached)
                 }
             }
-            val got = latch.await(8L + px / 128L, TimeUnit.SECONDS)
-            android.util.Log.d(TAG, "export $exact: ${if (cache.get(exact) != null) "3D" else if (got) "flat (no picture)" else "flat (timed out)"}")
+            if (cached == null) {
+                val latch = CountDownLatch(1)
+                main.post {
+                    val onDisk = dir?.let { File(it, file(exact)).exists() } == true
+                    when {
+                        cache.get(exact) != null -> latch.countDown()
+                        web == null && !onDisk -> latch.countDown() // nothing can draw it now: the flat one will do
+                        else -> get(name, px, yaw, mm, { latch.countDown() }, urgent = true)
+                    }
+                }
+                val timeoutMs = if (maxWaitMs > 0L) maxWaitMs else (8000L + px * 8L)
+                val got = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+                android.util.Log.d(TAG, "export $exact: ${if (cache.get(exact) != null) "3D" else if (got) "flat (no picture)" else "flat (timed out)"}")
+            }
         }
         val b = cache.get(exact)
         if (b == null) Cartridge3D.draw(c, cx, base, h, name, yaw = yaw, leader = leader, shadow = shadow)
@@ -277,6 +355,16 @@ object CartridgeSprites {
             shade.shader = null
         }
         c.drawBitmap(bmp, null, RectF(left, top, left + imgW, top + imgH), paint)
+    }
+
+    /**
+     * A picture [get] gave, placed as [draw] places it, at [alpha] (0..255): for a caller that keeps
+     * the picture it had on screen while a new one is made (no flat drawing in between).
+     */
+    fun drawPicture(c: Canvas, bmp: Bitmap, cx: Float, base: Float, h: Float, shadow: Float = 1f, alpha: Int = 255) {
+        paint.alpha = alpha.coerceIn(0, 255)
+        place(c, bmp, cx, base, h, shadow)
+        paint.alpha = 255
     }
 
     /** The picture's height in pixels for a cartridge [h] tall (for a caller that wants the picture itself). */

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Subtle recede for Home underneath lifted/zoomed modules -->
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:interpolator="@interpolator/page_ios_ease"
+    android:duration="260">
+    <scale
+        android:fromXScale="1.0"
+        android:toXScale="0.965"
+        android:fromYScale="1.0"
+        android:toYScale="0.965"
+        android:pivotX="50%p"
+        android:pivotY="50%p" />
+    <alpha
+        android:fromAlpha="1.0"
+        android:toAlpha="0.88" />
+</set>

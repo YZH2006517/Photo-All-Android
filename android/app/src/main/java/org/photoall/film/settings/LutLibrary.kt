@@ -21,8 +21,10 @@ import java.io.File
 object LutLibrary {
     class Lut(val id: String, val label: String, val group: String, val user: Boolean = false)
 
-    const val USER_GROUP = "我的 LUT"
+    const val USER_GROUP = "我的"
 
+    @Volatile var version = 0
+        private set
     @Volatile private var builtin: List<Lut> = emptyList()
     @Volatile private var mine: List<Lut> = emptyList()
     private val luts get() = builtin + mine
@@ -33,6 +35,7 @@ object LutLibrary {
         private set
     private val cache = LruCache<String, ByteArray>(8)
 
+    @Synchronized
     fun load(context: Context) {
         if (builtin.isNotEmpty()) return
         val json = JSONObject(context.assets.open("luts/manifest.json").bufferedReader().use { it.readText() })
@@ -44,6 +47,35 @@ object LutLibrary {
             Lut(o.getString("id"), o.getString("label"), o.getString("group"))
         }
         mine = readMine(context)
+        migrate(context)
+    }
+
+    /**
+     * Entries put ahead of others shift every index after them: the LUT chosen before follows.
+     * "leading" is the shift the stored choice already has from the CCD and retro LUTs (one
+     * build had 22, marked by order 2); "tail" how many made-in-code looks (录像带, 套色印刷;
+     * now in the album's editor instead) sat ahead of the user's own LUTs in a test build.
+     */
+    private fun migrate(context: Context) {
+        val prefs = context.getSharedPreferences("luts", Context.MODE_PRIVATE)
+        val store = SettingsStore(context)
+        val tail = 0
+        val applied = prefs.getInt("leading", if (prefs.getInt("order", 1) >= 2) 22 else 0)
+        if (applied != leading) {
+            val chosen = store[Settings.LUT].toInt()
+            if (chosen > applied) store[Settings.LUT] = (chosen - applied + leading).toFloat()
+            else if (chosen > 0) { store[Settings.LUT] = 0f; store[Settings.LUT_ON] = 0f }
+        }
+        val tailWas = prefs.getInt("tail", 0)
+        if (tailWas != tail) {
+            val chosen = store[Settings.LUT].toInt()
+            if (chosen > builtin.size - tail + tailWas) store[Settings.LUT] = (chosen - tailWas + tail).toFloat()
+            // one of those looks itself: gone, so no LUT
+            else if (chosen > builtin.size - tail) { store[Settings.LUT] = 0f; store[Settings.LUT_ON] = 0f }
+        }
+        prefs.edit().putInt("leading", leading).putInt("tail", tail).putInt("order", 3).apply()
+        // Reconcile active LUT by stable string ID so future bundled LUT additions/reorders never shift user LUTs
+        store.reconcileLutId()
     }
 
     val count: Int get() = luts.size + 1
@@ -53,8 +85,35 @@ object LutLibrary {
     fun group(index: Int): String = luts.getOrNull(index - 1)?.group ?: ""
     fun isUser(index: Int): Boolean = luts.getOrNull(index - 1)?.user == true
 
+    /** The family shown first in the LUT sheet: the LUTs the user keeps at hand. */
+    const val FAVOURITES = "收藏"
+
+    private fun favouritePrefs(context: Context) = context.getSharedPreferences("lut_favourites", Context.MODE_PRIVATE)
+
+    /** Whether the LUT at [index] is kept in 收藏 (by its id, so imports and deletions don't shift it). */
+    fun isFavourite(context: Context, index: Int): Boolean {
+        val id = luts.getOrNull(index - 1)?.id ?: return false
+        return favouritePrefs(context).getStringSet("ids", emptySet())!!.contains(id)
+    }
+
+    /** Into 收藏, or out of it if it was there; the new state. */
+    fun toggleFavourite(context: Context, index: Int): Boolean {
+        val id = luts.getOrNull(index - 1)?.id ?: return false
+        val prefs = favouritePrefs(context)
+        val ids = prefs.getStringSet("ids", emptySet())!!.toMutableSet()
+        val now = ids.add(id) || run { ids.remove(id); false }
+        prefs.edit().putStringSet("ids", ids).apply()
+        return now
+    }
+
     /** The CCD camera behind a selection index ("compact2004"), or null for any other LUT. */
     fun digicam(index: Int): String? = luts.getOrNull(index - 1)?.id?.takeIf { it.startsWith("digicam/") }?.removePrefix("digicam/")
+
+    /** The id of the entry at a selection index ("vhs/home"), or null for none. */
+    fun id(index: Int): String? = luts.getOrNull(index - 1)?.id
+
+    /** The index of the entry with this id (0 if there is none). */
+    fun indexOf(id: String): Int = luts.indexOfFirst { it.id == id } + 1
 
     /** Every selectable entry as "group · label" (index 0 first). */
     fun entries(): List<String> = listOf("无 LUT") + luts.map { "${it.group} · ${it.label}" }
@@ -64,9 +123,45 @@ object LutLibrary {
         val lut = luts.getOrNull(index - 1) ?: return null
         cache.get(lut.id)?.let { return it }
         val bytes = if (lut.user) File(dir(context), "${lut.id}.rgb").readBytes()
-            else context.assets.open("luts/${lut.id}.rgb").use { it.readBytes() }
+            else runCatching { unpack(context.assets.open("luts/${lut.id}.rgbz").use { it.readBytes() }) }
+                .getOrElse { context.assets.open("luts/${lut.id}.rgb").use { it.readBytes() } }
         cache.put(lut.id, bytes)
         return bytes
+    }
+
+    /**
+     * A packed LUT (tools/pack_luts.py: "LZ" 1 N, then the raw-deflated differences along red,
+     * then along green) back to its N^3 RGB bytes, exactly as they were.
+     */
+    private fun unpack(data: ByteArray): ByteArray {
+        require(data.size > 4 && data[0] == 'L'.code.toByte() && data[1] == 'Z'.code.toByte() && data[2] == 1.toByte())
+        val n = data[3].toInt() and 0xff
+        val row = n * 3
+        val out = ByteArray(n * n * n * 3)
+        val inflater = java.util.zip.Inflater(true)
+        try {
+            inflater.setInput(data, 4, data.size - 4)
+            var at = 0
+            while (at < out.size) {
+                val got = inflater.inflate(out, at, out.size - at)
+                if (got == 0 && (inflater.finished() || inflater.needsInput() || inflater.needsDictionary())) break
+                at += got
+            }
+            require(at == out.size)
+        } finally { inflater.end() }
+        // along green: each row plus the one before it; then along red: each texel plus the one before
+        for (plane in 0 until n) {
+            val p0 = plane * n * row
+            for (g in 1 until n) {
+                val r0 = p0 + g * row
+                for (k in 0 until row) out[r0 + k] = (out[r0 + k] + out[r0 - row + k]).toByte()
+            }
+            for (g in 0 until n) {
+                val r0 = p0 + g * row
+                for (k in 3 until row) out[r0 + k] = (out[r0 + k] + out[r0 + k - 3]).toByte()
+            }
+        }
+        return out
     }
 
     // ---- the user's own -----------------------------------------------------------------------
@@ -174,14 +269,45 @@ object LutLibrary {
      * for a camera LUT) and adds it to the user's LUTs. Returns its selection index. Call
      * off the main thread.
      */
+    /** A text file's bytes: UTF-8 (a BOM dropped) when they are valid UTF-8, else GB18030 (GBK, GB2312). */
+    private fun decodeText(bytes: ByteArray): String {
+        val start = if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) 3 else 0
+        val body = java.nio.ByteBuffer.wrap(bytes, start, bytes.size - start)
+        return runCatching {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(body).toString()
+        }.getOrElse { String(bytes, start, bytes.size - start, java.nio.charset.Charset.forName("GB18030")) }
+    }
+
+    fun hasUserLuts(): Boolean = mine.isNotEmpty()
+
+    @Synchronized
+    fun reloadMine(context: Context) {
+        if (builtin.isEmpty()) load(context)
+        else mine = readMine(context)
+    }
+
     fun importCube(context: Context, uri: Uri, fallbackName: String, input: Input = Input.DISPLAY): Int {
+        // a .cube from a Chinese tool often writes its TITLE in GBK: read as UTF-8 only if it is
+        val bytes = context.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+        return importCubeBytes(context, bytes, fallbackName, input)
+    }
+
+    fun importCubeBytes(context: Context, bytes: ByteArray, fallbackName: String, input: Input = Input.DISPLAY, replaceSameName: Boolean = false): Int =
+        importCubeText(context, decodeText(bytes), fallbackName, input, replaceSameName)
+
+    @Synchronized
+    fun importCubeText(context: Context, cubeText: String, fallbackName: String, input: Input = Input.DISPLAY, replaceSameName: Boolean = false): Int {
+        load(context)
         var n = 0
         var title: String? = null
         val lo = floatArrayOf(0f, 0f, 0f)
         val hi = floatArrayOf(1f, 1f, 1f)
         var values = FloatArray(0)
         var at = 0
-        context.contentResolver.openInputStream(uri)!!.bufferedReader().useLines { lines ->
+        cubeText.lineSequence().let { lines ->
             for (raw in lines) {
                 val line = raw.trim()
                 if (line.isEmpty() || line.startsWith("#")) continue
@@ -227,19 +353,45 @@ object LutLibrary {
                 out[o++] = (v.coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
             }
         }
-        val id = "user_${System.currentTimeMillis()}"
+        // a title that still will not read (an encoding we don't know): the file's own name
+        val label = (title?.takeIf { t -> t.none { it == '\uFFFD' || (it.isISOControl()) } }
+            ?: fallbackName.substringBeforeLast('.')).trim().ifBlank { "我的 LUT" }.take(40)
+        val existing = if (replaceSameName) mine.firstOrNull { it.label == label } else null
+        if (existing != null) {
+            File(dir(context), "${existing.id}.rgb").writeBytes(out)
+            cache.remove(existing.id)
+            version++
+            return indexOf(existing.id)
+        }
+        var seq = System.currentTimeMillis()
+        while (mine.any { it.id == "user_$seq" }) seq++
+        val id = "user_$seq"
         File(dir(context), "$id.rgb").writeBytes(out)
-        mine = mine + Lut(id, title ?: fallbackName, USER_GROUP, user = true)
+        mine = mine + Lut(id, label, USER_GROUP, user = true)
         writeMine(context)
+        version++
         return count - 1
     }
 
-    /** Removes one of the user's LUTs; the ones after it move up one. */
+    /** Gives one of the user's LUTs a new name (its file, place and 收藏 stay); false when it can't. */
+    fun rename(context: Context, index: Int, label: String): Boolean {
+        val lut = luts.getOrNull(index - 1)?.takeIf { it.user } ?: return false
+        val name = label.trim().take(40)
+        if (name.isEmpty()) return false
+        mine = mine.map { if (it.id == lut.id) Lut(it.id, name, USER_GROUP, user = true) else it }
+        writeMine(context)
+        version++
+        return true
+    }
+
+    /** Removes one of the user's LUTs; reconciles active LUT selection by stable ID. */
     fun delete(context: Context, index: Int) {
         val lut = luts.getOrNull(index - 1)?.takeIf { it.user } ?: return
         File(dir(context), "${lut.id}.rgb").delete()
         cache.remove(lut.id)
         mine = mine.filter { it.id != lut.id }
         writeMine(context)
+        version++
+        SettingsStore(context).reconcileLutId()
     }
 }

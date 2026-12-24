@@ -206,8 +206,17 @@ object FrameDesigner {
             Border.CUSTOM -> customMargins(pw, ph, d)
             else -> listOf(0f, 0f, 0f, 0f)
         }
-        val w = (pw + l + r).roundToInt()
-        val h = (ph + top + b).roundToInt()
+        val rawW = pw + l + r
+        val rawH = ph + top + b
+        val sheetScale = min(1f, maxLong.toFloat() / max(rawW, rawH).coerceAtLeast(1f))
+        val spw = pw * sheetScale
+        val sph = ph * sheetScale
+        val sl = l * sheetScale
+        val stop = top * sheetScale
+        val sr = r * sheetScale
+        val sb = b * sheetScale
+        val w = (spw + sl + sr).roundToInt().coerceAtLeast(1)
+        val h = (sph + stop + sb).roundToInt().coerceAtLeast(1)
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -226,8 +235,8 @@ object FrameDesigner {
             c.drawColor(bg)
             cardLuma = luma(bg)
         }
-        val photo = RectF(l, top, l + pw, top + ph)
-        val radius = if (d.border == Border.NONE) 0f else s * 0.045f * d.corner
+        val photo = RectF(sl, stop, sl + spw, stop + sph)
+        val radius = if (d.border == Border.NONE) 0f else (s * sheetScale) * 0.045f * d.corner
         // the photo lifted off the card
         if (d.shadow && d.border != Border.NONE) {
             paint.color = 0x59000000

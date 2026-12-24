@@ -8,22 +8,51 @@ import android.view.WindowInsetsController
 
 /** Only to catch crashes from the first moment, in every screen. */
 class PhotoAllApp : Application() {
+    private companion object { const val CLASSIC_ONCE = "classic_default_1" }
+
     override fun onCreate() {
         super.onCreate()
         // the GPU probe's process (engine/GpuProbe): only there to compile, nothing to set up
         if (getProcessName().endsWith(org.photoall.film.engine.GpuProbe.PROCESS_SUFFIX)) return
         CrashReport.install(this)
+        org.photoall.film.settings.FilmLab.init(this)
+        // 经典 is the default style: a new install starts in it, and so does the first start of
+        // this version over an older one (once; the user can change it after, it stays as chosen)
+        val ui = getSharedPreferences("ui", MODE_PRIVATE)
+        if (!ui.getBoolean(CLASSIC_ONCE, false)) {
+            org.photoall.film.settings.SettingsStore(this)[org.photoall.film.settings.Settings.THEME] =
+                org.photoall.film.settings.Settings.CLASSIC_THEME.toFloat()
+            ui.edit().putBoolean(CLASSIC_ONCE, true).apply()
+        }
+        org.photoall.film.ui.Christmas.arrive(this)
         org.photoall.film.engine.GpuProbe.app = this
+        org.photoall.film.ui.Christmas.app = this
+        org.photoall.film.ui.LauncherIcon.watch(this)
         resetQuirksAfterSystemUpdate()
+        // the latest photo's colours for 经典's ground, read now: every screen opens on them
+        org.photoall.film.ui.Style.loadAmbient(this)
         // no status bar in any screen of the app: it comes back only on a swipe from the top
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-            override fun onActivityResumed(activity: Activity) = hideStatusBar(activity)
-            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
-            override fun onActivityStarted(activity: Activity) {}
+            override fun onActivityResumed(activity: Activity) {
+                hideStatusBar(activity)
+                // 圣诞 ran out while the app was in the background (the camera looks for itself)
+                if (org.photoall.film.ui.Christmas.expire(activity) && (activity is org.photoall.film.gallery.GalleryActivity ||
+                    activity is org.photoall.film.gallery.LightboxActivity || activity is org.photoall.film.settings.SettingsActivity)) activity.recreate()
+            }
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                org.photoall.film.ui.PageMotion.attach(activity)
+                org.photoall.film.ui.LauncherIcon.created(activity)
+            }
+            // 经典: the screen's panes on QWEA0's liquid glass (after the screen is built)
+            override fun onActivityPostCreated(activity: Activity, savedInstanceState: Bundle?) {
+                hideStatusBar(activity)
+                org.photoall.film.ui.LiquidKeys.install(activity)
+            }
+            override fun onActivityStarted(activity: Activity) = org.photoall.film.ui.LauncherIcon.started()
             override fun onActivityPaused(activity: Activity) {}
-            override fun onActivityStopped(activity: Activity) {}
+            override fun onActivityStopped(activity: Activity) = org.photoall.film.ui.LauncherIcon.stopped(activity)
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
-            override fun onActivityDestroyed(activity: Activity) {}
+            override fun onActivityDestroyed(activity: Activity) = org.photoall.film.ui.LauncherIcon.destroyed(activity)
         })
     }
 
@@ -53,11 +82,13 @@ class PhotoAllApp : Application() {
 
     private fun hideStatusBar(activity: Activity) {
         val window = activity.window ?: return
-        window.decorView.post {
+        val apply: () -> Unit = {
             window.insetsController?.let {
                 it.hide(WindowInsets.Type.statusBars())
                 it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             }
         }
+        apply()
+        window.decorView.post(apply)
     }
 }

@@ -55,7 +55,10 @@ window.CartridgeModel = function (THREE, renderer, look) {
     g.fillStyle = light ? '#f4f1e8' : '#161616';
     g.font = 'bold ' + Math.round(h * 0.085) + 'px sans-serif';
     g.textAlign = 'center'; g.textBaseline = 'middle';
-    for (let k = 0; k < 6; k++) g.fillText(look.maker, (k + 0.5) * w / 6, h * 0.088);
+    // as many times round as fit with a gap (a long name, PHOTO ALL, ran into itself at six)
+    const each = g.measureText(look.maker).width + h * 0.12;
+    const n = Math.max(1, Math.min(6, Math.floor(w / each)));
+    for (let k = 0; k < n; k++) g.fillText(look.maker, (k + 0.5) * w / n, h * 0.088);
     // the face: stock name, ISO, the line beneath
     g.fillStyle = look.ink;
     g.font = 'bold ' + Math.round(h * 0.15) + 'px "Roboto Condensed", sans-serif-condensed, sans-serif';

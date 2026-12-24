@@ -12,10 +12,17 @@ fun ExecutorService.later(task: () -> Unit) {
     if (isShutdown) return
     try {
         execute {
-            // an error in the task is reported, and the thread lives on for the next one
+            if (isShutdown || Thread.currentThread().isInterrupted) return@execute
+            // an error in the task is reported, and the thread lives on for the next one;
+            // normal cancellation from onDestroy() -> shutdownNow() is never a crash.
             try {
                 task()
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } catch (_: java.nio.channels.ClosedByInterruptException) {
+                Thread.currentThread().interrupt()
             } catch (e: Throwable) {
+                if (isShutdown || Thread.currentThread().isInterrupted) return@execute
                 android.util.Log.e("later", "task failed", e)
                 Thread.currentThread().let { t -> Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(t, e) }
             }

@@ -1,0 +1,235 @@
+#version 450
+// encode.comp for a file of its own precision: 16 bits a channel, in sRGB, Display P3 or
+// Adobe RGB (1998). Everything the look is made of (tone, scan inversion, black and white
+// points, the creative LUT) is worked out exactly as encode.comp does, in sRGB's primaries, and
+// only then carried to the output's; so a wide file is the same picture, with the colours sRGB
+// had to press in left further out. Keep the two in step.
+//
+// Modes (lut.z):
+//   0 as is: a print, a scanned slide, or an already display-referred source
+//   1 neutral tone curve: scene light without film (raw sources)
+//   2 negative scan: invert a scanned negative like a lab scanner, then tone curve
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 0) uniform sampler2D img_in;
+layout(set = 1, binding = 1, rgba16ui) uniform writeonly restrict uimage2D img_out;
+// Creative LUT as an atlas: width n (red), height n*n (green + blue * n).
+layout(set = 1, binding = 2) uniform sampler2D img_lut;
+layout(push_constant) uniform push_t
+{
+  vec4 row0;     // Rec.2020 -> output primaries, rows; w unused
+  vec4 row1;
+  vec4 row2;
+  vec4 lut;      // x strength (0 = off), y edge size n, z mode
+  vec4 mid;      // negative scan: log2 transmittance of mid grey per channel; print / slide: q, m, on
+  vec4 slope;    // log2 transmittance drop per stop of exposure, per channel
+  vec4 toe;      // relative exposure (stops) of unexposed film, per channel
+  vec4 wide;     // x: 0 sRGB, 1 Display P3, 2 Adobe RGB
+} push;
+
+const float kCalibLow = -16.0, kCalibRange = 20.0;
+
+// linear sRGB -> linear Display P3 / Adobe RGB, rows (both D65)
+const mat3 kSrgbToP3R = mat3(0.822462, 0.177538, 0.0, 0.033194, 0.966806, 0.0, 0.017083, 0.072397, 0.910520);
+const mat3 kSrgbToAdobeR = mat3(0.715126, 0.284874, 0.0, 0.0, 1.0, 0.0, 0.0, 0.041162, 0.958838);
+
+// linear sRGB -> the output's primaries
+mat3 to_wide()
+{
+  return push.wide.x > 1.5 ? transpose(kSrgbToAdobeR) : push.wide.x > 0.5 ? transpose(kSrgbToP3R) : mat3(1.0);
+}
+
+vec3 eotf(vec3 v)
+{
+  return mix(v / 12.92, pow((v + 0.055) / 1.055, vec3(2.4)), greaterThan(v, vec3(0.04045)));
+}
+
+vec3 oetf(vec3 v)
+{
+  return mix(v * 12.92, 1.055 * pow(v, vec3(1.0 / 2.4)) - 0.055, greaterThan(v, vec3(0.0031308)));
+}
+
+// A scanned negative is scene light already (inverted and calibrated per stock, mid grey at
+// 0.18), so it is shown as it is for as long as the display can: straight up to 0.5
+// (about a stop and a half over mid grey), then rolled off toward white, the slope
+// continuous. A diffuse white (about +2.3 stops) lands near 0.77, +3 stops near 0.92, +4
+// at white. The earlier curve compressed from mid grey up, flattening every highlight.
+vec3 shoulder(vec3 x)
+{
+  x = max(x, 0.0);
+  const float knee = 0.5;
+  return mix(x, knee + (1.0 - knee) * (1.0 - exp(-(x - knee) / (1.0 - knee))), greaterThan(x, vec3(knee)));
+}
+
+// Display rendering for scene light without film: white-point normalised Narkowicz ACES
+// curve (white = 1.65 linear, +3.2 stops over mid grey; scale 0.6160 keeps mid grey 0.18
+// at exact 0.18 while rolling sensor highlights smoothly all the way to display white 1.0).
+vec3 tone(vec3 x)
+{
+  x = max(x, 0.0) * 0.6160;
+  vec3 y = x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14);
+  return clamp(y * 1.238803, 0.0, 1.0);
+}
+
+// The film's output brought into the display's gamut softly instead of clipped: in CAM16-UCS
+// (CIE 224:2017 / Li et al. 2017, D65, Y_b=20, L_A=64/(5*pi), average surround), chroma is
+// compressed towards the output gamut boundary at constant lightness and hue by a smooth
+// knee d / (1 + d^p)^(1/p), avoiding OkLab's negative-L-cone hue collapse on deep blues.
+const float kKnee = 6.0;
+const mat3 kRec2020ToXyzR = (mat3(0.636958, 0.144617, 0.168881, 0.262700, 0.677998, 0.059302,
+                                          0.0, 0.028073, 1.060985));
+// Standard CIE 224:2017 CAM16 M16 matrix (row-major; v * M applies M to v)
+const mat3 kXyzToCat16R = mat3(
+     0.401288,  0.650173, -0.051461,
+    -0.250268,  1.204414,  0.045854,
+    -0.002079,  0.048952,  0.953127);
+// Exact full-adaptation D65 CAM16 constants (D = 1.0 so D65 white maps to exact J'=100, a=b=0)
+const vec3  kCamD = vec3(1.025078, 0.983784, 0.921670);
+const float kCamFL = 0.273131;
+const float kCamFL025 = 0.722926; // kCamFL^0.25
+const float kCamNbb = 1.000304;
+const float kCamCZ = 1.329778;    // c * z = 0.69 * 1.927214
+const float kCamAw = 25.534909;
+const float kCamF073 = 1.309924;  // (1.64 - 0.29^0.2)^0.73
+const float kCamP1Scale = 3847.323; // (50000 / 13) * N_c * N_cb
+float knee(float d) { return d / pow(1.0 + pow(d, kKnee), 1.0 / kKnee); }
+vec3 to_ucs(vec3 xyz)
+{
+  vec3 rgb_c = kCamD * ((xyz * 100.0) * kXyzToCat16R);
+  vec3 t = pow(kCamFL * abs(rgb_c) * 0.01, vec3(0.42));
+  vec3 rgb_a = sign(rgb_c) * 400.0 * t / (t + 27.13) + 0.1;
+  float a = rgb_a.r - (12.0 * rgb_a.g - rgb_a.b) / 11.0;
+  float b = (rgb_a.r + rgb_a.g - 2.0 * rgb_a.b) / 9.0;
+  float u = (20.0 * rgb_a.r + 20.0 * rgb_a.g + 21.0 * rgb_a.b) * 0.05;
+  float A = (2.0 * rgb_a.r + rgb_a.g + 0.05 * rgb_a.b - 0.305) * kCamNbb;
+  if(A <= 0.0) return vec3(0.0);
+  float J = 100.0 * pow(A / kCamAw, kCamCZ);
+  float h = atan(b, a);
+  float h_deg = mod(degrees(h), 360.0);
+  float h_p = h_deg < 20.14 ? h_deg + 360.0 : h_deg;
+  float e_t = 0.25 * (cos(radians(h_p) + 2.0) + 3.8);
+  float tv = kCamP1Scale * e_t * length(vec2(a, b)) / max(u + 0.305, 1e-6);
+  float C = pow(max(tv, 0.0), 0.9) * sqrt(J * 0.01) * kCamF073;
+  float M = C * kCamFL025;
+  float Jp = 1.7 * J / (1.0 + 0.007 * J);
+  float Mp = log(1.0 + 0.0228 * M) / 0.0228;
+  return vec3(Jp, Mp * cos(h), Mp * sin(h));
+}
+vec3 from_ucs(vec3 ucs)
+{
+  float Jp = ucs.x;
+  if(Jp <= 0.0) return vec3(0.0);
+  float J = Jp / (1.7 - 0.007 * Jp);
+  float Mp = length(ucs.yz);
+  float M = (exp(0.0228 * Mp) - 1.0) / 0.0228;
+  float C = M / kCamFL025;
+  float h = atan(ucs.z, ucs.y);
+  float h_deg = mod(degrees(h), 360.0);
+  float h_p = h_deg < 20.14 ? h_deg + 360.0 : h_deg;
+  float e_t = 0.25 * (cos(radians(h_p) + 2.0) + 3.8);
+  float A = kCamAw * pow(J * 0.01, 1.0 / kCamCZ);
+  float alpha = C / max(sqrt(J * 0.01), 1e-6);
+  float tv = alpha > 0.0 ? pow(alpha / kCamF073, 1.0 / 0.9) : 0.0;
+  float p1 = kCamP1Scale * e_t;
+  float p2 = A / kCamNbb + 0.305;
+  float a = 0.0, b = 0.0;
+  if(tv > 1e-7)
+  {
+    float ch = cos(h), sh = sin(h);
+    float r_ab = (23.0 * (p2 + 0.305) * tv) / (23.0 * p1 + 11.0 * tv * ch + 108.0 * tv * sh);
+    a = r_ab * ch;
+    b = r_ab * sh;
+  }
+  vec3 rgb_a = vec3(
+      (460.0 * p2 + 451.0 * a + 288.0 * b) / 1403.0,
+      (460.0 * p2 - 891.0 * a - 261.0 * b) / 1403.0,
+      (460.0 * p2 - 220.0 * a - 6300.0 * b) / 1403.0);
+  vec3 u = rgb_a - 0.1;
+  vec3 absu = abs(u);
+  vec3 rgb_c = sign(u) * (100.0 / kCamFL) * pow(27.13 * absu / max(400.0 - absu, vec3(1e-5)), vec3(1.0 / 0.42));
+  return ((rgb_c / kCamD) * inverse(kXyzToCat16R)) * 0.01;
+}
+vec3 gamut_compress(vec3 rgb, mat3 wide)
+{ // rgb: linear, the primaries `wide` leads to from sRGB
+  mat3 out_from_xyz = wide * transpose(mat3(push.row0.xyz, push.row1.xyz, push.row2.xyz)) * inverse(transpose(kRec2020ToXyzR));
+  vec3 ucs = to_ucs(inverse(out_from_xyz) * rgb);
+  if(ucs.x <= 0.0) return max(rgb, vec3(0.0));
+  float chroma = length(ucs.yz);
+  vec2 hue = chroma > 1e-6 ? ucs.yz / chroma : vec2(0.0);
+  // Keep display white able to reach exact (1, 1, 1) without truncating the top of the histogram
+  // (film/paper toes and scan shoulder already roll off smoothly into 1.0 before gamut_compress)
+  float l = min(ucs.x, 100.0);
+  // the boundary's chroma at this lightness and hue in CAM16-UCS
+  float lo = 0.0, hi = 65.0;
+  for(int i = 0; i < 14; i++)
+  {
+    float mid = 0.5 * (lo + hi);
+    vec3 t = out_from_xyz * from_ucs(vec3(l, hue * mid));
+    if(all(greaterThanEqual(t, vec3(-1e-4))) && all(lessThanEqual(t, vec3(1.0 + 1e-4)))) lo = mid;
+    else hi = mid;
+  }
+  float c = lo > 1e-4 ? knee(chroma / lo) * lo : 0.0;
+  return max(out_from_xyz * from_ucs(vec3(l, hue * c)), vec3(0.0));
+}
+// Trilinear: the sampler interpolates red and green within a blue slice, we blend slices.
+vec3 creative(vec3 c)
+{
+  float n = push.lut.y;
+  vec3 p = clamp(c, 0.0, 1.0) * (n - 1.0);
+  float b0 = min(floor(p.b), n - 2.0);
+  vec2 uv = vec2((p.r + 0.5) / n, (p.g + 0.5 + b0 * n) / (n * n));
+  vec3 lo = textureLod(img_lut, uv, 0.0).rgb;
+  vec3 hi = textureLod(img_lut, uv + vec2(0.0, 1.0 / n), 0.0).rgb;
+  return mix(lo, hi, p.b - b0);
+}
+
+void main()
+{
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if(any(greaterThanEqual(p, imageSize(img_out)))) return;
+  vec3 rgb = texelFetch(img_in, p, 0).rgb;
+  rgb = vec3(dot(push.row0.xyz, rgb), dot(push.row1.xyz, rgb), dot(push.row2.xyz, rgb));
+  int mode = int(push.lut.z + 0.5);
+  if(mode == 3)
+  { // a negative scanned as it is, log coded as encode.comp shows it (no dither at this depth)
+    vec3 l = clamp((log2(max(rgb, vec3(1e-6))) - kCalibLow) / kCalibRange, 0.0, 1.0);
+    imageStore(img_out, p, uvec4(uvec3(l * 65535.0 + 0.5), 65535u));
+    return;
+  }
+  if(mode == 2)
+  { // density above mid grey -> stops of exposure; unexposed film maps to black
+    vec3 stops = (push.mid.xyz - log2(max(rgb, vec3(1e-6)))) / push.slope.xyz;
+    vec3 base = exp2(push.toe.xyz);
+    rgb = 0.18 * (exp2(stops) - base) / (1.0 - base);
+  }
+  if(mode == 0 && push.mid.z > 0.5)
+  { // a print or a slide seen against its own base: luminance mapped Y' = m Y + q (mid: q, m),
+    // the colour kept (each pixel scaled by Y'/Y), as the reference's black/white correction
+    // A lift (q > 0) is added as a neutral grey: scaled by Y'/Y it would multiply a near-black
+    // pixel's colour by thousands, and on a GPU that flushes tiny values to zero per channel
+    // the one channel left (green) came out as pure green shadows (a Xiaomi 17 Ultra).
+    if(push.mid.x >= 0.0) rgb = push.mid.y * rgb + push.mid.x;
+    else
+    {
+      float y = dot(max(rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+      float y2 = max(push.mid.y * y + push.mid.x, 0.0);
+      rgb = y > 1e-7 ? rgb * (y2 / y) : vec3(y2);
+    }
+  }
+  if(mode == 1) rgb = tone(rgb);
+  else if(mode == 2) rgb = shoulder(rgb);
+  mat3 wide = to_wide();
+  if(push.lut.x > 0.0 && push.lut.y >= 2.0)
+  { // the LUT is made for sRGB: rendered there, then carried over
+    if(push.lut.w > 0.5) rgb = gamut_compress(rgb, mat3(1.0));
+    vec3 c = oetf(clamp(rgb, 0.0, 1.0));
+    rgb = wide * eotf(mix(c, creative(c), push.lut.x));
+  }
+  else
+  {
+    rgb = wide * rgb;
+    if(push.lut.w > 0.5) rgb = gamut_compress(rgb, wide);
+  }
+  rgb = clamp(rgb, 0.0, 1.0);
+  vec3 v = push.wide.x > 1.5 ? pow(rgb, vec3(256.0 / 563.0)) : oetf(rgb);
+  imageStore(img_out, p, uvec4(uvec3(v * 65535.0 + 0.5), 65535u));
+}

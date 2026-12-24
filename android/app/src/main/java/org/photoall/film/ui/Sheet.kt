@@ -29,21 +29,41 @@ class Sheet(context: Context, title: String, content: View, header: View? = null
             /** In portrait, a fixed share of the screen's height (0: fit the content, up to 3/4). */
             private val fixedHeight: Float = 0f,
             /** False: the screen behind stays as it is (a sheet used while looking at the picture). */
-            dimmed: Boolean = true) : Dialog(context) {
+            dimmed: Boolean = true,
+            /** Coloured clear glass in this tint (the workshop's step, the lightbox) instead of the frosted panel. */
+            tint: Int? = null,
+            /** [content] scrolls by itself (a list that reuses its rows): no scroll view round it. Needs [fixedHeight]. */
+            ownScroll: Boolean = false) : Dialog(context) {
     private val density = context.resources.displayMetrics.density
     private fun dp(v: Float) = (v * density).toInt()
     private val panel: LinearLayout
     private var closing = false
     private val side = context.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
     private val dimTo = if (!dimmed) 0f else if (side) 0.22f else 0.45f
+    /** The system frosts what is behind a window (Android 12+, not in battery saver). */
+    private val blurs = android.os.Build.VERSION.SDK_INT >= 31 &&
+        (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).isCrossWindowBlurEnabled
+    private val glassTint: Int? = tint?.let { t ->
+        // clearer where the screen behind is frosted; deep enough to read on where it is not
+        val a = (t ushr 24) / 255f
+        val to = if (blurs) a * 0.66f else maxOf(a, 0.9f)
+        (t and 0xffffff) or ((to * 255).toInt().coerceIn(0, 255) shl 24)
+    }
+    /** Ink on the tinted glass: light on a deep tint, dark on a pale one. */
+    private val ink: Int = tint?.let { t ->
+        val l = 0.299f * Color.red(t) + 0.587f * Color.green(t) + 0.114f * Color.blue(t)
+        if (l > 150f) 0xff17171a.toInt() else 0xfff6f6f8.toInt()
+    } ?: Style.TEXT
 
     init {
         panel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16f), dp(if (side) 14f else 10f), dp(16f), dp(16f))
-            background = GradientDrawable().apply {
-                setColor(Style.SURFACE)
-                val r = dp(22f).toFloat()
+            background = if (glassTint != null) TintGlass(density, glassTint, dp(30f).toFloat(), side) else GradientDrawable().apply {
+                // glass: a deep frosted panel over the blurred screen (Android 12+ blurs it)
+                setColor(if (!Style.glass) Style.SURFACE else if (Style.palette.light) 0xf2f7f7fa.toInt() else 0xe6142229.toInt())
+                if (Style.glass) setStroke(dp(1f).coerceAtLeast(1), if (Style.palette.light) 0x14000000 else 0x26ffffff)
+                val r = dp(if (Style.glass) 30f else 22f).toFloat()
                 cornerRadii = if (side) floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
                     else floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
             }
@@ -67,7 +87,7 @@ class Sheet(context: Context, title: String, content: View, header: View? = null
         }
         val handle = FrameLayout(context).apply {
             addView(View(context).apply {
-                background = GradientDrawable().apply { cornerRadius = dp(2f).toFloat(); setColor(Style.HAIRLINE) }
+                background = GradientDrawable().apply { cornerRadius = dp(2f).toFloat(); setColor(if (glassTint != null) (ink and 0xffffff) or 0x59000000 else Style.HAIRLINE) }
             }, FrameLayout.LayoutParams(dp(36f), dp(4f), Gravity.CENTER))
             setOnTouchListener(DragToClose())
         }
@@ -78,12 +98,15 @@ class Sheet(context: Context, title: String, content: View, header: View? = null
                 text = title
                 textSize = 17f
                 typeface = Style.medium
-                setTextColor(Style.TEXT)
+                setTextColor(ink)
             }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(ImageView(context).apply {
                 contentDescription = "关闭"
-                setImageDrawable(CloseIcon(Style.TEXT))
-                background = Style.surface(context, fill = Style.SURFACE_2, radiusDp = 18f)
+                setImageDrawable(CloseIcon(ink))
+                background = if (glassTint != null) GradientDrawable().apply {
+                    cornerRadius = dp(18f).toFloat(); setColor((ink and 0xffffff) or 0x1f000000)
+                    setStroke(dp(1f).coerceAtLeast(1), (ink and 0xffffff) or 0x24000000)
+                } else Style.surface(context, fill = Style.SURFACE_2, radiusDp = 18f)
                 setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
                 setOnClickListener { dismiss() }
             }, LinearLayout.LayoutParams(dp(36f), dp(36f)))
@@ -93,7 +116,12 @@ class Sheet(context: Context, title: String, content: View, header: View? = null
         // At most three quarters of the screen; longer content scrolls. From the side: the
         // full height, the rest scrolling under the title.
         val cap = (context.resources.displayMetrics.heightPixels * 0.75f).toInt()
-        panel.addView(object : ScrollView(context) {
+        if (ownScroll) panel.addView(content.apply {
+            isVerticalScrollBarEnabled = false
+            isVerticalFadingEdgeEnabled = side
+            setFadingEdgeLength(dp(18f))
+        }, LinearLayout.LayoutParams(-1, 0, 1f))
+        else panel.addView(object : ScrollView(context) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) =
                 if (side || fixedHeight > 0f) super.onMeasure(widthMeasureSpec, heightMeasureSpec)
                 else super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(cap, View.MeasureSpec.AT_MOST))
@@ -130,12 +158,18 @@ class Sheet(context: Context, title: String, content: View, header: View? = null
             setDimAmount(0f)
             setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             attributes = attributes.apply { windowAnimations = 0 } // the panel animates itself
+            // glass: the screen behind frosted (Android 12+, where the system allows blur)
+            if ((Style.glass || glassTint != null) && dimTo > 0f && android.os.Build.VERSION.SDK_INT >= 31) {
+                addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                attributes = attributes.apply { blurBehindRadius = dp(28f) }
+            }
         }
     }
 
     /** Rises from below while the screen behind dims. */
     override fun show() {
         super.show()
+        LiquidKeys.install(this) // 经典: its keys on liquid glass
         panel.alpha = 0f
         panel.post {
             if (side) panel.translationX = -panel.width.toFloat() else panel.translationY = panel.height.toFloat()
@@ -158,7 +192,13 @@ class Sheet(context: Context, title: String, content: View, header: View? = null
         if (side) away.translationX(-panel.width.toFloat()) else away.translationY(panel.height.toFloat())
         away
             .setInterpolator(android.view.animation.AccelerateInterpolator(1.6f))
-            .withEndAction { super.dismiss() }.start()
+            // the activity may have gone while the sheet sank (a button that finished it): its
+            // window is no longer attached and dismissing would throw (Huawei VOL-AL00 report)
+            .withEndAction {
+                val decor = window?.decorView
+                if (decor == null || !decor.isAttachedToWindow) return@withEndAction
+                try { super.dismiss() } catch (_: IllegalArgumentException) {}
+            }.start()
     }
 
     private fun dim(from: Float, to: Float, ms: Long) {
@@ -230,4 +270,41 @@ class Sheet(context: Context, title: String, content: View, header: View? = null
         @Deprecated("Deprecated in Java")
         override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
     }
+}
+
+/**
+ * A sheet's coloured clear glass: the tint, a bright rim along its top edge fading down the
+ * sides (the light catching the glass), rounded where it meets the screen.
+ */
+internal class TintGlass(private val d: Float, private val shade: Int, private val radius: Float,
+                         private val side: Boolean) : android.graphics.drawable.Drawable() {
+    private val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val path = android.graphics.Path()
+    private val r = android.graphics.RectF()
+    override fun draw(c: android.graphics.Canvas) {
+        val b = bounds
+        val rad = radius
+        val radii = if (side) floatArrayOf(0f, 0f, rad, rad, rad, rad, 0f, 0f) else floatArrayOf(rad, rad, rad, rad, 0f, 0f, 0f, 0f)
+        r.set(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat())
+        path.reset(); path.addRoundRect(r, radii, android.graphics.Path.Direction.CW)
+        p.style = android.graphics.Paint.Style.FILL; p.shader = null; p.color = shade
+        c.drawPath(path, p)
+        // a soft sheen down from the top edge
+        p.shader = android.graphics.LinearGradient(0f, r.top, 0f, r.top + 90 * d, 0x1effffff, 0x00ffffff, android.graphics.Shader.TileMode.CLAMP)
+        c.drawPath(path, p)
+        p.style = android.graphics.Paint.Style.STROKE
+        p.strokeWidth = 1.1f * d
+        r.inset(0.6f * d, 0.6f * d)
+        path.reset(); path.addRoundRect(r, radii, android.graphics.Path.Direction.CW)
+        p.shader = if (side) android.graphics.LinearGradient(r.right, 0f, r.left, 0f, intArrayOf(0xb3ffffff.toInt(), 0x29ffffff, 0x0affffff),
+                floatArrayOf(0f, 0.15f, 1f), android.graphics.Shader.TileMode.CLAMP)
+            else android.graphics.LinearGradient(0f, r.top, 0f, r.top + 4 * rad, intArrayOf(0xb3ffffff.toInt(), 0x29ffffff, 0x0affffff),
+                floatArrayOf(0f, 0.18f, 1f), android.graphics.Shader.TileMode.CLAMP)
+        c.drawPath(path, p)
+        p.shader = null
+    }
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(cf: android.graphics.ColorFilter?) {}
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
 }

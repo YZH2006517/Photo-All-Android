@@ -1,12 +1,5 @@
-import java.util.Properties
-
 plugins {
     id("com.android.application")
-}
-
-// Kept out of the repository: the problem-report address (cloud/report) and its token.
-val localProps = Properties().apply {
-    rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
 }
 
 android {
@@ -28,14 +21,29 @@ android {
         applicationId = "org.photoall.film"
         minSdk = 29
         targetSdk = 36
-        versionCode = 143
-        versionName = "0.3.0"
+        versionCode = 167
+        versionName = "0.5.0"
         ndk { abiFilters += "arm64-v8a" }
-        buildConfigField("String", "REPORT_URL", "\"${localProps.getProperty("report.url", "")}\"")
-        buildConfigField("String", "REPORT_TOKEN", "\"${localProps.getProperty("report.token", "")}\"")
     }
 
+    // Independent sideload target for debug; release keeps production package id and stable signing key.
+    buildTypes {
+        getByName("debug") {
+            applicationIdSuffix = ".integration"
+            versionNameSuffix = "-integration"
+        }
+        getByName("release") {
+            isMinifyEnabled = true
+            isShrinkResources = false
+            signingConfig = signingConfigs.getByName("debug")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+        }
+    }
     buildFeatures { buildConfig = true }
+    lint { checkReleaseBuilds = false }
 
     externalNativeBuild {
         cmake {
@@ -49,14 +57,23 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    // spectra/profile LUTs are already compact binary data
-    androidResources { noCompress += "lut" }
+    // Compress DEX and native libraries inside the APK (lossless; shrinks APK by ~13 MB with zero runtime loss)
+    packaging {
+        dex { useLegacyPackaging = true }
+        jniLibs { useLegacyPackaging = true }
+    }
+
+    // rgbz files are already deflated (tools/pack_luts.py); .lut is streamed via AAsset_read so APK zip can compress it
+    androidResources { noCompress += listOf("rgbz") }
 }
 
 dependencies {
+    implementation(files("heifwriter.jar"))
     val camerax = "1.6.2" // 1.5+ for RAW (DNG) capture
     implementation("androidx.camera:camera-core:$camerax")
     implementation("androidx.camera:camera-camera2:$camerax")
     implementation("androidx.camera:camera-lifecycle:$camerax")
     implementation("androidx.activity:activity:1.10.1")
+    // reading a shared preset's QR code in the app (Apache-2.0, github.com/zxing/zxing)
+    implementation("com.google.zxing:core:3.5.3")
 }

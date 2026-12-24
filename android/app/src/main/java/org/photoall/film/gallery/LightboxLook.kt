@@ -11,6 +11,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import org.photoall.film.ui.Christmas
 import org.photoall.film.ui.Skin
 
 /**
@@ -28,7 +29,8 @@ object LightboxLook {
     val skinned get() = Skin.active
 
     /** The light table's own styles (not the app's theme): chosen in its settings, 经典 first. */
-    val SKINS = listOf(Skin.CAMERA to "经典", Skin.SACRED to "光", Skin.ANIME to "漫", Skin.FATE to "风", Skin.RANGEFINDER to "旁轴")
+    val SKINS get() = listOf(Skin.CAMERA to "经典", Skin.SACRED to "光", Skin.ANIME to "漫", Skin.FATE to "风", Skin.RANGEFINDER to "旁轴") +
+        (if (Christmas.open) listOf(Skin.CHRISTMAS to "圣诞") else emptyList())
 
     fun skin(context: android.content.Context) =
         context.getSharedPreferences("lightbox", android.content.Context.MODE_PRIVATE).getInt("skin", Skin.CAMERA)
@@ -56,6 +58,7 @@ object LightboxLook {
         Skin.SACRED, Skin.FATE -> INK
         Skin.ANIME -> NAVY
         Skin.RANGEFINDER -> CHROME_INK
+        Skin.CHRISTMAS -> Christmas.CREAM
         else -> 0xf2ffffff.toInt()
     }
     /** Words not chosen. */
@@ -63,6 +66,7 @@ object LightboxLook {
         Skin.SACRED, Skin.FATE -> 0x9e161514.toInt()
         Skin.ANIME -> 0xa61b1464.toInt()
         Skin.RANGEFINDER -> 0xa3e8e6df.toInt()
+        Skin.CHRISTMAS -> 0xb8f8f1e2.toInt()
         else -> 0xb3ffffff.toInt()
     }
     /** The style's accent: a key that is on, 自选, 选片, 清理. */
@@ -71,6 +75,7 @@ object LightboxLook {
         Skin.ANIME -> PINK
         Skin.FATE -> ULTRA
         Skin.RANGEFINDER -> SIGNAL
+        Skin.CHRISTMAS -> Christmas.CANDLE
         else -> CLASSIC_GOLD
     }
     /** Words on a chosen panel. */
@@ -79,6 +84,7 @@ object LightboxLook {
         Skin.ANIME -> 0xffffffff.toInt()
         Skin.FATE -> PAPER
         Skin.RANGEFINDER -> INK
+        Skin.CHRISTMAS -> Christmas.CREAM
         else -> 0xffffffff.toInt()
     }
     /** The modes' sliding thumb. */
@@ -87,6 +93,7 @@ object LightboxLook {
         Skin.ANIME -> PINK
         Skin.FATE -> ULTRA
         Skin.RANGEFINDER -> 0xffd2d0c9.toInt()
+        Skin.CHRISTMAS -> Christmas.RED
         else -> 0x47ffffff
     }
 
@@ -96,6 +103,7 @@ object LightboxLook {
         Skin.ANIME -> 12f
         Skin.FATE -> 0f
         Skin.RANGEFINDER -> 5f
+        Skin.CHRISTMAS -> 10f
         else -> 16f
     }
     val cardPadDp: Int get() = when (Skin.kind) {
@@ -103,6 +111,7 @@ object LightboxLook {
         Skin.ANIME -> 9   // room for the card's offset shadow
         Skin.FATE -> 8
         Skin.RANGEFINDER -> 6
+        Skin.CHRISTMAS -> 7
         else -> 6
     }
 
@@ -111,12 +120,14 @@ object LightboxLook {
      * 经典's glass (0x4d and up: chosen); the other styles read the same alpha as chosen or not.
      */
     fun glass(d: Float, tint: Int = 0x1fffffff, radiusDp: Float = -1f, shadow: Boolean = true): Drawable =
-        if (Skin.kind == Skin.CAMERA || !skinned) Glass(d, tint, radiusDp, shadow)
+        if (Skin.kind == Skin.CAMERA) org.photoall.film.ui.Style.Glass(d, tint, if (radiusDp < 0) 999f * d else radiusDp * d)
+        else if (!skinned) Glass(d, tint, radiusDp, shadow)
         else Panel(Skin.kind, d, (tint ushr 24) >= 0x40, radiusDp, shadow)
 
     /** The card under the table. */
     fun card(d: Float): Drawable =
-        if (Skin.kind == Skin.CAMERA || !skinned) Glass(d, 0x14ffffff, radiusDp = 22f)
+        if (Skin.kind == Skin.CAMERA) org.photoall.film.ui.Style.Glass(d, 0x14ffffff, 22f * d)
+        else if (!skinned) Glass(d, 0x14ffffff, radiusDp = 22f)
         else Housing(Skin.kind, d, tableCornerDp + cardPadDp)
 
     /** The other styles' panels: their own materials, rimmed as their keys are. */
@@ -197,6 +208,11 @@ object LightboxLook {
                     }
                     p.style = Paint.Style.FILL
                 }
+                Skin.CHRISTMAS -> {
+                    // blue enamel in a steel rim, the cartridge's red once chosen
+                    if (shadow) { p.color = 0x01000000; p.setShadowLayer(6f * d, 0f, 2f * d, 0x59000000); c.drawRoundRect(r, radius, radius, p); p.clearShadowLayer() }
+                    Christmas.enamel(c, p, r, radius, d, pressed, chosen)
+                }
                 Skin.RANGEFINDER -> {
                     // vulcanite in a chrome rim; chosen: bright chrome
                     if (shadow) { p.color = 0x01000000; p.setShadowLayer(6f * d, 0f, 2f * d, 0x66000000); c.drawRoundRect(r, radius, radius, p); p.clearShadowLayer() }
@@ -237,6 +253,7 @@ object LightboxLook {
         Skin.ANIME -> 0xd1fff1f6.toInt()
         Skin.FATE -> 0xdbefede6.toInt()
         Skin.RANGEFINDER -> 0xbf0d0d0e.toInt()
+        Skin.CHRISTMAS -> 0x990a1c38.toInt()
         else -> 0x99000000.toInt()
     }
 
@@ -331,6 +348,96 @@ object LightboxLook {
     }
 
     /**
+     * 经典's liquid glass (Android 13+): the table, drawn small and blurred on the GPU a few times
+     * a second, made the window's ground ([org.photoall.film.ui.Style.Ambient]) — under the
+     * [Backdrop], so never seen itself — for every pane of glass to bend, as the default
+     * theme's glass bends its photo ground. [update] after the table draws.
+     */
+    class GlassGround(private val activity: android.app.Activity, private val source: android.view.View) {
+        private val ground = org.photoall.film.ui.Style.Ambient(dark = true)
+        private var reader: android.media.ImageReader? = null
+        private var renderer: android.graphics.HardwareRenderer? = null
+        private val node = android.graphics.RenderNode("lightbox-ground")
+        private var last = 0L
+        private var failed = false
+        private val again = Runnable { snapNow() }
+        private var panes: List<android.view.View>? = null
+
+        init { activity.window.setBackgroundDrawable(ground) }
+
+        /**
+         * The table moved: a new ground once it rests (a drag or a fling not slowed by it: the
+         * snapshot waits for the GPU, and every pane of glass bends the new one again), or at
+         * most every 0.6 s while it keeps moving.
+         */
+        fun update() {
+            if (failed || android.os.Build.VERSION.SDK_INT < 33) return
+            val root = activity.window.decorView
+            root.removeCallbacks(again)
+            if (android.os.SystemClock.uptimeMillis() - last >= 600) snapNow()
+            else root.postDelayed(again, 140)
+        }
+
+        private fun snapNow() {
+            if (failed) return
+            val root = activity.window.decorView
+            if (root.width == 0 || source.width == 0) return
+            root.removeCallbacks(again)
+            last = android.os.SystemClock.uptimeMillis()
+            runCatching { snap(root.width, root.height) }.onFailure {
+                android.util.Log.w("LightboxGlass", "ground", it); failed = true
+            }
+        }
+
+        private fun snap(rw: Int, rh: Int) {
+            val k = 1f / 8
+            val w = maxOf(8, (rw * k).toInt()); val h = maxOf(8, (rh * k).toInt())
+            val r = reader?.takeIf { it.width == w && it.height == h } ?: run {
+                renderer?.destroy(); reader?.close()
+                android.media.ImageReader.newInstance(w, h, android.graphics.PixelFormat.RGBA_8888, 2,
+                    android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or android.hardware.HardwareBuffer.USAGE_GPU_COLOR_OUTPUT).also { nr ->
+                    reader = nr
+                    renderer = android.graphics.HardwareRenderer().apply { setSurface(nr.surface); setContentRoot(node) }
+                }
+            }
+            node.setPosition(0, 0, w, h)
+            node.setRenderEffect(android.graphics.RenderEffect.createBlurEffect(3f, 3f, Shader.TileMode.CLAMP))
+            val c = node.beginRecording(w, h)
+            try {
+                c.drawColor(org.photoall.film.ui.Style.BG)
+                // as the Backdrop shows it: the table blown up to cover the screen, then this small
+                val cover = maxOf(rw.toFloat() / source.width, rh.toFloat() / source.height)
+                c.scale(k, k)
+                c.translate((rw - source.width * cover) / 2, (rh - source.height * cover) / 2)
+                c.scale(cover, cover)
+                source.draw(c)
+            } finally { node.endRecording() }
+            renderer!!.createRenderRequest().setWaitForPresent(true).syncAndDraw()
+            val image = r.acquireLatestImage() ?: return
+            val buffer = image.hardwareBuffer
+            val bmp = buffer?.let { android.graphics.Bitmap.wrapHardwareBuffer(it, android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)) }
+            buffer?.close(); image.close()
+            if (bmp == null) return
+            ground.own = bmp
+            // the panes bend the new ground: each drawn again (found once, they stay)
+            val list = panes ?: ArrayList<android.view.View>().also { out ->
+                fun walk(v: android.view.View) {
+                    if (v.background is org.photoall.film.ui.Style.Glass) out += v
+                    if (v is android.view.ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+                }
+                walk(activity.window.decorView)
+                panes = out
+            }
+            for (v in list) v.invalidate()
+        }
+
+        /** The screen's views changed (a bar rebuilt): the panes looked for again. */
+        fun rescan() { panes = null }
+
+        fun release() { renderer?.destroy(); reader?.close(); renderer = null; reader = null; node.discardDisplayList() }
+    }
+
+    /**
      * Behind the whole screen in 经典: the table itself, blown up to cover it, blurred and
      * dimmed, so the glass has the photos' colours to frost (Android 12+; before it, plain).
      */
@@ -345,12 +452,15 @@ object LightboxLook {
                 48f * resources.displayMetrics.density, 48f * resources.displayMetrics.density, Shader.TileMode.CLAMP))
         }
 
-        /** The table drew a frame: follow it, at most about fifteen times a second. */
+        /**
+         * The table drew a frame: followed once it rests, or at most every 0.4 s while it keeps
+         * moving (blurred this much, the lag does not show; drawing the whole table again each
+         * time slowed the drag).
+         */
         fun poke() {
             if (!live || mirroring) return
-            val now = android.os.SystemClock.uptimeMillis()
             removeCallbacks(again)
-            if (now - last >= 66) invalidate() else postDelayed(again, 66 - (now - last))
+            if (android.os.SystemClock.uptimeMillis() - last >= 400) invalidate() else postDelayed(again, 120)
         }
 
         override fun onDraw(c: Canvas) {
@@ -455,6 +565,11 @@ object LightboxLook {
                 p.color = 0x731f2bd0; p.strokeWidth = 0.6f * d
                 c.drawLine(10 * d, 0f, 10 * d, h, p); c.drawLine(w - 10 * d, 0f, w - 10 * d, h, p)
             }
+            Skin.CHRISTMAS -> {
+                // the snow at the blue hour, dimmed: the table's own light stays the brightest thing
+                Christmas.ground(c, w, h)
+                c.drawColor(0x73061226)
+            }
             Skin.RANGEFINDER -> {
                 p.shader = vulcanite; p.alpha = 150
                 c.drawRect(0f, 0f, w, h, p)
@@ -471,6 +586,7 @@ object LightboxLook {
         Skin.SACRED -> 0xffe2dccb.toInt()
         Skin.CAMERA -> 0xff272c2e.toInt()
         Skin.RANGEFINDER -> 0xff1d1d1d.toInt()
+        Skin.CHRISTMAS -> 0xff14294a.toInt()
         Skin.ANIME -> 0xffffe6f0.toInt()
         Skin.FATE -> 0xffd9d7cf.toInt()
         else -> fallback
@@ -481,6 +597,7 @@ object LightboxLook {
         Skin.SACRED -> 0xffb23a25.toInt()   // rubric
         Skin.CAMERA -> 0xffe3b341.toInt()   // amber grease pencil
         Skin.RANGEFINDER -> 0xffe0362a.toInt()
+        Skin.CHRISTMAS -> 0xffffb02e.toInt()
         Skin.ANIME -> 0xffff3d86.toInt()
         Skin.FATE -> ULTRA
         else -> fallback
@@ -489,6 +606,7 @@ object LightboxLook {
     /** The roll's title. */
     fun titleFace(fallback: Typeface): Typeface = when (Skin.kind) {
         Skin.SACRED, Skin.FATE -> Typeface.create(Typeface.SERIF, Typeface.BOLD_ITALIC)
+        Skin.CHRISTMAS -> Christmas.figures
         Skin.CAMERA -> Typeface.create("sans-serif-condensed", Typeface.BOLD)
         Skin.RANGEFINDER -> Typeface.create("sans-serif-light", Typeface.NORMAL)
         Skin.ANIME -> Typeface.create("sans-serif-black", Typeface.ITALIC)
@@ -553,6 +671,14 @@ object LightboxLook {
                     p.shader = null
                     p.style = Paint.Style.STROKE; p.strokeWidth = 1 * d; p.color = 0xff55544f.toInt()
                     c.drawRoundRect(r, 10 * d, 10 * d, p)
+                }
+                Skin.CHRISTMAS -> {
+                    // blue enamel in its steel rim, a fine yellow rule inside it
+                    val k = if (cornerDp >= 0) cornerDp * d else 12 * d
+                    r.inset(0.8f * d, 0.8f * d)
+                    Christmas.enamel(c, p, r, k, d, pressed = false)
+                    p.style = Paint.Style.STROKE; p.strokeWidth = 0.7f * d; p.color = 0x80f0b52e.toInt()
+                    r.inset(3.4f * d, 3.4f * d); c.drawRoundRect(r, k - 3.4f * d, k - 3.4f * d, p)
                 }
                 Skin.RANGEFINDER -> {
                     // vulcanite in a bright chrome edge, as a rangefinder's top plate meets its body
