@@ -36,7 +36,7 @@ object FilmLabel {
     }
 
     fun pretty(name: String) = customLooks[name]?.let { "${it.maker} ${it.title}" }
-        ?: org.photoall.film.settings.FilmLab.of(name)?.let { "${it.name} ${it.iso}" }
+        ?: org.photoall.film.settings.FilmLab.of(name)?.label
         ?: name.replace(Regex("""\s*(push|pull)\s*\d+""", RegexOption.IGNORE_CASE), "").trim()
             .split(' ').joinToString(" ") { it.replaceFirstChar(Char::uppercase) }
 

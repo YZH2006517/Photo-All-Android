@@ -23,8 +23,11 @@ import org.photoall.film.export.ExportQueue
 import org.photoall.film.export.ExportQueueActivity
 import org.photoall.film.export.ExportSheet
 import org.photoall.film.export.ExportSpec
+import org.photoall.film.settings.FilmLab
 import org.photoall.film.settings.LookFamilies
 import org.photoall.film.settings.LutLibrary
+import org.photoall.film.settings.Presets
+import org.photoall.film.settings.Recipe
 import org.photoall.film.settings.Setting
 import org.photoall.film.settings.SettingValues
 import org.photoall.film.settings.Settings
@@ -46,7 +49,7 @@ import kotlin.math.roundToInt
 
 /**
  * Developing the user's own pictures: the system photo picker first, then the picture, with one
- * set of controls under it at a time (胶卷, 相纸, LUT: the look strip; 调整: one value on one
+ * set of controls under it at a time (预设, 胶卷, 相纸, LUT: the look strip; 调整: one value on one
  * ruler), the file's format and one button that sends every picture chosen to be developed with
  * that recipe. What is set once and left (胶片色彩, 测光, 边框, 参数) waits behind ⋯ in the title bar.
  * The preview is the engine's own develop, small.
@@ -65,12 +68,17 @@ class ImportActivity : ComponentActivity() {
     // the recipe, starting from the camera's (changing it here leaves the camera's alone)
     private var filmOn = true
     private var film = 0
+    /** The 传奇 film on (its negative id, [film] its base); 0: none. */
+    private var lab = 0
     private var printOn = true
     private var paper = 0
     private var lut = 0
     private var lutStrength = 1f
     private var evThirds = 0
-    private var page = 0
+    private var page = FILM
+    /** The preset last put on here (its `created`; 0: none). */
+    private var presetOn = 0L
+    private var presets: List<Presets.Preset> = emptyList()
     // fine adjustments (微调): white balance, how much of the phone's rendering is taken
     // back off, and the EDR headroom; kept between imports
     private val tunePrefs by lazy { getSharedPreferences("import_tune", MODE_PRIVATE) }
@@ -115,20 +123,26 @@ class ImportActivity : ComponentActivity() {
      */
     private val local = HashMap<String, Float>()
     private val values = object : SettingValues {
-        override fun get(key: String) = local[key] ?: store[key]
+        // the look is this screen's own, never the camera's (whose 传奇 film would come along)
+        override fun get(key: String) = lookNow(key) ?: local[key] ?: store[key]
         override fun set(key: String, value: Float) {
-            if (local[key] == value) return
-            local[key] = value
+            if (!setLook(key, value)) {
+                if (local[key] == value) return
+                local[key] = value
+            }
+            if (quiet) return
             syncPanel()
             schedulePreview(250L)
         }
         override fun resetAll() {
-            for (setting in Settings.all) if (engineParam(setting)) local[setting.key] = setting.default
+            for (setting in Settings.all) if (engineParam(setting)) local[setting.key] = Recipe.base(this, setting.key)
             paramsPanel?.refresh()
             syncPanel()
             schedulePreview(60L)
         }
     }
+    /** Many values going in at once: one refresh after them, not one each. */
+    private var quiet = false
     /** The parameters as they were when the screen opened: "adjusted" is a difference from them. */
     private val initial = HashMap<String, Float>()
     private val openSections = mutableSetOf<String>()
@@ -290,12 +304,7 @@ class ImportActivity : ComponentActivity() {
         store = SettingsStore(this)
         LutLibrary.load(this)
         haptics = Haptics(window.decorView) { store[Settings.HAPTICS].toInt() }
-        filmOn = store.flag(Settings.FILM_ON)
-        film = store["film"].toInt().coerceIn(0, FilmEngine.filmStocks.lastIndex)
-        printOn = store.flag(Settings.PRINT_ON)
-        paper = store["paper"].toInt().coerceIn(0, FilmEngine.papers.lastIndex)
-        lut = if (store.flag(Settings.LUT_ON)) store[Settings.LUT].toInt().coerceIn(0, LutLibrary.count - 1) else 0
-        lutStrength = store[Settings.LUT_STRENGTH].takeIf { it > 0f } ?: 1f
+        cameraLook()
         meter = tunePrefs.getBoolean("meter", true)
         framed = tunePrefs.getBoolean("frame", false)
         spec = ExportSpec.last(this)
@@ -310,7 +319,8 @@ class ImportActivity : ComponentActivity() {
         // and the original (no gain map) not dimmed when held up for comparison
         for (setting in Settings.all) if (engineParam(setting)) initial[setting.key] = store[setting.key]
         // the parameters the last import was developed with, straight on again (相机 goes back)
-        lastParams()?.let { use(it) }
+        // (not over a 传奇 film: its parameters are part of it)
+        if (lab == 0) lastParams()?.let { use(it) }
         onBackPressedDispatcher.addCallback(this, closeParams)
         build()
         @Suppress("DEPRECATION")
@@ -409,7 +419,7 @@ class ImportActivity : ComponentActivity() {
 
         // one slot, two sets of controls: the look strip with its families, or 调整
         picker = LookPicker(this).apply {
-            onHover = { i -> haptics.play(Haptics.Event.TICK); applyPick(i, settled = false); markGroup(i) }
+            onHover = { i -> haptics.play(Haptics.Event.TICK); if (page != PRESET) applyPick(i, settled = false); markGroup(i) }
             onSettle = { i -> applyPick(i, settled = true) }
         }
         groupTabs = LinearLayout(this).apply {
@@ -435,7 +445,7 @@ class ImportActivity : ComponentActivity() {
             addView(pickerStrip, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL))
             addView(adjustPane, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL))
         }
-        pages = Segmented(this, listOf("胶卷", "相纸", "LUT", "调整")).apply {
+        pages = Segmented(this, listOf("预设", "胶卷", "相纸", "LUT", "调整")).apply {
             onPick = { p -> if (p != page) { page = p; haptics.play(Haptics.Event.SEGMENT); showPage(animate = true) } }
         }
 
@@ -693,16 +703,17 @@ class ImportActivity : ComponentActivity() {
         }
     }
 
-    private fun sourceName(): String = sources().firstOrNull { holds(it.second) }?.first ?: "已改动"
+    private fun sourceName(): String = presets.firstOrNull { it.created == presetOn && Presets.matches(it, values) }?.name
+        ?: sources().firstOrNull { it.holds() }?.name ?: "已改动"
 
     /** 引擎参数: the camera's, the last import's, a preset; or these kept as one. */
     private fun pickSource() {
         val list = sources()
-        SettingsSheets.showChoiceSheet(this, "引擎参数", list.map { it.first } + "把现在的存为预设…", list.indexOfFirst { holds(it.second) },
+        SettingsSheets.showChoiceSheet(this, "引擎参数", list.map { it.name } + "把现在的存为预设…", list.indexOfFirst { it.holds() },
             subtitle = "换一套参数起步，或在「调整 › 全部参数」里细调") { i ->
             if (i == list.size) { savePreset(); return@showChoiceSheet }
             haptics.play(Haptics.Event.SEGMENT)
-            use(list[i].second)
+            list[i].put()
             paramsPanel?.refresh()
             syncPanel(); schedulePreview(60L)
         }
@@ -721,53 +732,116 @@ class ImportActivity : ComponentActivity() {
         }.getOrNull()
     }
 
-    /** A preset's look: its film, paper and LUT (what the picker above shows). */
-    private val lookKeys = setOf(Settings.FILM_ON, "film", Settings.PRINT_ON, "paper", Settings.LUT_ON, Settings.LUT, Settings.LUT_STRENGTH)
-
-    private fun lookNow(k: String): Float = when (k) {
+    /** The look's own values (film, paper, LUT: what the strip shows); null: [key] is not one of them. */
+    private fun lookNow(key: String): Float? = when (key) {
         Settings.FILM_ON -> if (filmOn) 1f else 0f
         "film" -> film.toFloat()
+        Settings.LAB -> lab.toFloat()
         Settings.PRINT_ON -> if (printOn) 1f else 0f
         "paper" -> paper.toFloat()
-        Settings.LUT_ON -> if (lut != 0) 1f else 0f
-        Settings.LUT -> lut.toFloat()
-        else -> lutStrength
+        Settings.LUT_ON -> if (lutOn) 1f else 0f
+        Settings.LUT -> lutKept.toFloat()
+        Settings.LUT_STRENGTH -> lutStrength
+        else -> null
     }
 
-    /**
-     * [target] (keys not in it: the camera's) as this picture's parameters; a preset's look
-     * (film, paper, LUT) put on the picker too.
-     */
+    /** The LUT named and whether it is on, set apart (as the camera's settings hold them); [lut] is what they come to. */
+    private var lutKept = 0
+    private var lutOn = false
+
+    private fun setLook(key: String, value: Float): Boolean {
+        when (key) {
+            Settings.FILM_ON -> filmOn = value >= 0.5f
+            // another stock puts a 传奇 film down, as the camera's settings do
+            "film" -> { film = value.toInt().coerceIn(0, FilmEngine.filmStocks.lastIndex); lab = 0 }
+            Settings.LAB -> lab = value.toInt()
+            Settings.PRINT_ON -> printOn = value >= 0.5f
+            "paper" -> paper = value.toInt().coerceIn(0, FilmEngine.papers.lastIndex)
+            Settings.LUT -> { lutKept = value.toInt().coerceIn(0, LutLibrary.count - 1); lut = if (lutOn) lutKept else 0 }
+            Settings.LUT_ON -> { lutOn = value >= 0.5f; lut = if (lutOn) lutKept else 0 }
+            Settings.LUT_STRENGTH -> lutStrength = value
+            else -> return false
+        }
+        return true
+    }
+
+    /** The film, paper and LUT the camera has on now. */
+    private fun cameraLook() {
+        filmOn = store.flag(Settings.FILM_ON)
+        film = store["film"].toInt().coerceIn(0, FilmEngine.filmStocks.lastIndex)
+        lab = FilmLab.active(store)?.id ?: 0
+        printOn = store.flag(Settings.PRINT_ON)
+        paper = store["paper"].toInt().coerceIn(0, FilmEngine.papers.lastIndex)
+        lutKept = store[Settings.LUT].toInt().coerceIn(0, LutLibrary.count - 1)
+        lutOn = store.flag(Settings.LUT_ON)
+        lut = if (lutOn) lutKept else 0
+        lutStrength = store[Settings.LUT_STRENGTH].takeIf { it > 0f } ?: 1f
+    }
+
+    /** [target] (keys not in it: the camera's) as this picture's parameters. */
     private fun use(target: Map<String, Float>) {
         local.clear()
-        for ((k, v) in target) if (k !in lookKeys && store[k] != v) local[k] = v
-        if (target.keys.none { it in lookKeys }) return
-        target[Settings.FILM_ON]?.let { filmOn = it >= 0.5f }
-        target["film"]?.let { film = it.toInt().coerceIn(0, FilmEngine.filmStocks.lastIndex) }
-        target[Settings.PRINT_ON]?.let { printOn = it >= 0.5f }
-        target["paper"]?.let { paper = it.toInt().coerceIn(0, FilmEngine.papers.lastIndex) }
-        target[Settings.LUT]?.let { lut = it.toInt().coerceIn(0, LutLibrary.count - 1) }
-        if (target[Settings.LUT_ON]?.let { it < 0.5f } == true) lut = 0
-        target[Settings.LUT_STRENGTH]?.takeIf { it > 0f }?.let { lutStrength = it }
-        slideScanned()
-        if (::picker.isInitialized && page != ADJUST) fillPicker(false)
+        for ((k, v) in target) if (store[k] != v) local[k] = v
     }
 
-    /** Whether the parameters now are [target]'s (its look as well, when it holds one). */
-    private fun holds(target: Map<String, Float>) = Settings.all.filter(::engineParam).all { st -> values[st.key] == (target[st.key] ?: store[st.key]) } &&
-        target.all { (k, v) -> k !in lookKeys || (k == Settings.LUT && target[Settings.LUT_ON]?.let { it < 0.5f } == true) ||
-            (k == Settings.LUT_STRENGTH && lut == 0) || lookNow(k) == (if (k == Settings.LUT_ON || k == Settings.FILM_ON || k == Settings.PRINT_ON) (if (v >= 0.5f) 1f else 0f) else v) }
+    /** Whether the parameters now are [target]'s. */
+    private fun holds(target: Map<String, Float>) = Settings.all.filter(::engineParam).all { st -> values[st.key] == (target[st.key] ?: store[st.key]) }
 
-    private fun sources(): List<Pair<String, Map<String, Float>>> {
-        val list = ArrayList<Pair<String, Map<String, Float>>>()
-        list += "跟随相机" to emptyMap()
-        lastParams()?.let { list += "上次冲洗用的" to it }
-        // every preset that holds a look or engine parameters (the camera's 预设 and 调参台's)
-        for (preset in org.photoall.film.settings.Presets.list(this)) {
-            val target = preset.values.filterKeys { k -> k in lookKeys || Settings.byKey[k]?.let(::engineParam) == true }
-            if (target.isNotEmpty()) list += preset.name to target
-        }
+    /** All as the camera has it: the look and every parameter. */
+    private fun followCamera() {
+        presetOn = 0L
+        local.clear()
+        cameraLook()
+        slideScanned()
+        if (::picker.isInitialized && page != ADJUST && page != PRESET) fillPicker(false)
+    }
+
+    /** The camera's 预设 [p] on this picture, the way the camera puts it on (a 传奇 film with its own look); what it does not hold is the camera's. */
+    private fun usePreset(p: Presets.Preset) {
+        quiet = true
+        local.clear()
+        cameraLook()
+        Presets.apply(p, values)
+        quiet = false
+        presetOn = p.created
+        slideScanned()
+        Presets.lutNote?.let { android.widget.Toast.makeText(this, it, android.widget.Toast.LENGTH_LONG).show() }
+        Presets.lutNote = null
+        if (::picker.isInitialized && page != ADJUST && page != PRESET) fillPicker(false)
+    }
+
+    private class Source(val name: String, val put: () -> Unit, val holds: () -> Boolean)
+
+    /** The presets with something for a picture (a look, or parameters), newest first; one of only a border has nothing. */
+    private fun loadPresets() {
+        presets = Presets.list(this).filter { p -> p.parts.any { it != Presets.Part.FRAME && it != Presets.Part.EXPOSURE } }.reversed()
+    }
+
+    private fun sources(): List<Source> {
+        loadPresets()
+        val list = ArrayList<Source>()
+        list += Source("跟随相机", ::followCamera) { presetOn == 0L && holds(emptyMap()) }
+        lastParams()?.let { last -> list += Source("上次冲洗用的", { presetOn = 0L; use(last) }) { holds(last) } }
+        for (p in presets) list += Source(p.name, { usePreset(p) }) { Presets.matches(p, values) }
         return list
+    }
+
+    /** The can a preset is shown by: its film's; without one, its LUT's or paper's swatch. */
+    private fun presetIcon(c: android.content.Context, p: Presets.Preset): View {
+        val v = p.values
+        val leg = v[Settings.LAB]?.toInt()?.let { FilmLab[it] }
+        val stock = leg?.stock ?: p.filmId ?: v["film"]?.toInt()?.let { FilmEngine.filmStocks.getOrNull(it) }
+        return when {
+            stock != null && (v[Settings.FILM_ON] ?: 1f) >= 0.5f -> CanisterView(c).apply { this.stock = stock }
+            p.lutLabel != null && (v[Settings.LUT_ON] ?: 1f) >= 0.5f -> Swatch(c).apply { show(Swatch.Kind.LUT, p.lutLabel) }
+            p.paperId != null -> Swatch(c).apply { show(Swatch.Kind.PAPER, p.paperId) }
+            else -> CanisterView(c)
+        }
+    }
+
+    private fun legends() = org.photoall.film.archive.ArchiveCatalog.run {
+        ensureLabelsRegistered()
+        legendaryDossiers.mapNotNull { legendaryFilmFor(it) }
     }
 
     /** These parameters kept as a 调参台 engine preset: offered here, on the 调参台 and in 拍摄设置. */
@@ -874,11 +948,18 @@ class ImportActivity : ComponentActivity() {
     // ---- the look strip ----------------------------------------------------------------------
 
     private fun fillPicker(animate: Boolean) {
+        val stocks = FilmEngine.filmStocks
+        if (page == PRESET) loadPresets()
         val (items, selected) = when (page) {
-            0 -> (listOf(LookPicker.Item("直出") { c -> CanisterView(c) }) + FilmEngine.filmStocks.map { stock ->
-                LookPicker.Item(CanisterView.displayName(stock)) { c -> CanisterView(c).apply { this.stock = stock } }
-            }) to (if (filmOn) film + 1 else 0)
-            1 -> (listOf(LookPicker.Item("直接扫描") { c -> Swatch(c).apply { show(Swatch.Kind.SCAN) } }) + FilmEngine.papers.map { p ->
+            PRESET -> (listOf(LookPicker.Item("跟随相机") { c -> CanisterView(c).apply { stock = FilmLab.stockName(store) ?: stocks.getOrNull(store["film"].toInt())?.takeIf { store.flag(Settings.FILM_ON) } } }) +
+                presets.map { p -> LookPicker.Item(p.name) { c -> presetIcon(c, p) } }) to
+                (presets.indexOfFirst { it.created == presetOn && Presets.matches(it, values) } + 1)
+            FILM -> legends().let { legs ->
+                (listOf(LookPicker.Item("直出") { c -> CanisterView(c) }) + (stocks + legs.map { it.stock }).map { stock ->
+                    LookPicker.Item(CanisterView.displayName(stock)) { c -> CanisterView(c).apply { this.stock = stock } }
+                }) to (if (!filmOn) 0 else legs.indexOfFirst { it.id == FilmLab.active(values)?.id }.let { if (it >= 0) stocks.size + 1 + it else film + 1 })
+            }
+            PAPER -> (listOf(LookPicker.Item("直接扫描") { c -> Swatch(c).apply { show(Swatch.Kind.SCAN) } }) + FilmEngine.papers.map { p ->
                 LookPicker.Item(LookFamilies.paperName(p)) { c -> Swatch(c).apply { show(Swatch.Kind.PAPER, p) } }
             }) to (if (printOn) paper + 1 else 0)
             else -> (0 until LutLibrary.count).map { i ->
@@ -886,13 +967,14 @@ class ImportActivity : ComponentActivity() {
             } to lut
         }
         groupOf = when (page) {
-            0 -> { i -> FilmEngine.filmStocks.getOrNull(i - 1)?.let { LookFamilies.film(it) } }
-            1 -> { i -> FilmEngine.papers.getOrNull(i - 1)?.let { LookFamilies.paper(it) } }
+            PRESET -> { _ -> null }
+            FILM -> { i -> if (i > stocks.size) LEGENDARY else stocks.getOrNull(i - 1)?.let { LookFamilies.film(it) } }
+            PAPER -> { i -> FilmEngine.papers.getOrNull(i - 1)?.let { LookFamilies.paper(it) } }
             else -> { i -> if (i == 0) null else LutLibrary.group(i).ifEmpty { null } }
         }
         val firsts = LinkedHashMap<String, Int>()
         for (i in items.indices) groupOf(i)?.let { g -> if (g !in firsts) firsts[g] = i }
-        groups = (if (page == 2) firsts.entries.sortedBy { if (it.key == LutLibrary.USER_GROUP) 0 else 1 } else firsts.entries)
+        groups = firsts.entries.sortedBy { if (it.key == LutLibrary.USER_GROUP || it.key == LEGENDARY) 0 else 1 }
             .map { it.key to it.value }
         shownGroup = null
         groupTabs.removeAllViews()
@@ -910,6 +992,14 @@ class ImportActivity : ComponentActivity() {
             styleTab(this, false)
             setOnClickListener { haptics.play(Haptics.Event.SEGMENT); picker.jumpTo(first) }
         }, LinearLayout.LayoutParams(-2, dp(Space.XXXL)))
+        if (page == PRESET) {
+            groupScroll.visibility = View.VISIBLE
+            groupTabs.gravity = Gravity.CENTER
+            groupTabs.addView(TextView(this).apply {
+                text = if (presets.isEmpty()) "还没有预设，先在相机的工具里存一个" else "滑到哪个就套用哪个"
+                textSize = 12.5f; maxLines = 1; setTextColor(0xff9a958c.toInt())
+            })
+        }
         picker.show(items, selected)
         markGroup(selected)
         if (animate) {
@@ -946,12 +1036,30 @@ class ImportActivity : ComponentActivity() {
         android.widget.Toast.makeText(this, "反转片本身就是正片，相纸已改为直接扫描", android.widget.Toast.LENGTH_SHORT).show()
     }
 
+    /** Film [index] of the strip (the stocks, then 传奇), its own look in or the last 传奇's out, as on the camera. */
+    private fun pickFilm(index: Int) {
+        quiet = true
+        val leg = legends().getOrNull(index - FilmEngine.filmStocks.size - 1)
+        when {
+            leg != null -> if (lab != leg.id || !filmOn) Recipe.loadFilm(values, leg)
+            lab == 0 -> if (index == 0) filmOn = false else { filmOn = true; film = index - 1 }
+            else -> Recipe.switchFilm(values) { lab = 0; if (index == 0) filmOn = false else { filmOn = true; film = index - 1 } }
+        }
+        quiet = false
+    }
+
     /** Look [index] of the page shown (0: straight out, scan, no LUT). */
     private fun applyPick(index: Int, settled: Boolean) {
         when (page) {
-            0 -> if (index == 0) filmOn = false else { filmOn = true; film = index - 1 }
-            1 -> if (index == 0) printOn = false else { printOn = true; paper = index - 1 }
-            else -> lut = index
+            PRESET -> {
+                val p = presets.getOrNull(index - 1)
+                // settled again on the one in use (changed since or not): nothing to put on
+                if (p != null && p.created == presetOn && Presets.matches(p, values)) return
+                if (p == null) followCamera() else usePreset(p)
+            }
+            FILM -> pickFilm(index)
+            PAPER -> if (index == 0) printOn = false else { printOn = true; paper = index - 1 }
+            else -> { lut = index; lutOn = index != 0; if (lutOn) lutKept = index }
         }
         slideScanned()
         syncPanel()
@@ -969,7 +1077,7 @@ class ImportActivity : ComponentActivity() {
 
     private fun syncPanel() {
         if (!::developButton.isInitialized) return
-        recipeLine.text = LookFamilies.recipeText(filmOn, printOn, CanisterView.displayName(FilmEngine.filmStocks[film]),
+        recipeLine.text = LookFamilies.recipeText(filmOn, printOn, CanisterView.displayName(FilmLab.stockName(values) ?: FilmEngine.filmStocks[film]),
             LookFamilies.paperName(FilmEngine.papers[paper]), lut)
         formatName.text = spec.format.name
         formatSpace.text = spec.space.label
@@ -984,7 +1092,7 @@ class ImportActivity : ComponentActivity() {
     // ---- developing ----------------------------------------------------------------------
 
     private fun recipe() = LookRecipe(params(), filmOn, film, printOn, paper, if (lut == 0) null else LutLibrary.id(lut), lutStrength,
-        evThirds / 3f, temp, tint, restore, edr, meter, store[Settings.CHROMA_NR], store[Settings.RAW_DENOISE])
+        evThirds / 3f, temp, tint, restore, edr, meter, values[Settings.CHROMA_NR], values[Settings.RAW_DENOISE], FilmLab.active(values)?.id ?: 0)
 
     private fun params(): Map<String, Float> = values.filmParams().toMutableMap().apply {
         this["film"] = film.toFloat()
@@ -1038,7 +1146,8 @@ class ImportActivity : ComponentActivity() {
         haptics.play(Haptics.Event.SEGMENT)
         syncPanel()
         // kept for the next import: 上次, and where it starts
-        tunePrefs.edit().putString(LAST_PARAMS, org.json.JSONObject().apply {
+        // (a 传奇 film's are its own, wrong on any other)
+        if (lab == 0) tunePrefs.edit().putString(LAST_PARAMS, org.json.JSONObject().apply {
             for ((k, v) in engineValues()) put(k, v.toDouble())
         }.toString()).apply()
         if (framed) developHere() else sendToQueue()
@@ -1159,8 +1268,12 @@ class ImportActivity : ComponentActivity() {
         /** The engine parameters the last import was developed with. */
         private const val LAST_PARAMS = "last_params"
         private const val MAX = 100
-        /** The fourth tab, after 胶卷, 相纸 and LUT. */
-        private const val ADJUST = 3
+        /** The tabs. */
+        private const val PRESET = 0
+        private const val FILM = 1
+        private const val PAPER = 2
+        private const val ADJUST = 4
+        private const val LEGENDARY = "传奇"
         /** dp: the look strip (marker, cans, families), and 调整 within the same. */
         private const val SLOT = 128
         private const val PREVIEW_EDGE = 1280

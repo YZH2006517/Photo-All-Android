@@ -277,7 +277,7 @@ internal fun CameraActivity.fillPicker(animate: Boolean) {
     val (items, selected) = when (lookPage) {
         0 -> {
             val legs = legendaryFilms()
-            val legItems = legs.map { f -> LookPicker.Item("${f.name} ${f.iso}") { c -> CanisterView(c).apply { this.stock = f.stock } } }
+            val legItems = legs.map { f -> LookPicker.Item(f.label) { c -> CanisterView(c).apply { this.stock = f.stock } } }
             (listOf(LookPicker.Item("直出") { c -> CanisterView(c) }) + FilmEngine.filmStocks.map { stock ->
                 LookPicker.Item(CanisterView.displayName(stock)) { c -> CanisterView(c).apply { this.stock = stock } }
             } + legItems) to lookIndex(0)
@@ -338,7 +338,13 @@ internal fun CameraActivity.syncLutDial() {
     val want = pickerOpen && lookPage == 2 && store.flag(Settings.LUT_ON) && chosenLut() != 0
     if (!lutDialDragging) lutDial.strength = store[Settings.LUT_STRENGTH]
     if (want == lutDialOn) return
+    main.removeCallbacks(lutDialAway)
     lutDialOn = want
+    revealLutDial(want)
+}
+
+/** The ring sweeps in, or away. */
+internal fun CameraActivity.revealLutDial(want: Boolean) {
     lutDialAnim?.cancel()
     lutDialAnim = android.animation.ValueAnimator.ofFloat(lutDial.reveal, if (want) 1f else 0f).apply {
         duration = if (want) 460 else 240
@@ -371,6 +377,10 @@ internal fun CameraActivity.animateDialActive(to: Float) {
  * more, anticlockwise for less, a whole turn for the whole range, so the arc's end
  * follows the finger round. The finger may wander past the button; near its centre
  * nothing turns (the angle there is noise). A tap is still the shutter.
+ *
+ * With the list closed a LUT in use is turned the same way: the ring comes in once the
+ * finger has plainly gone round (a hasty press that slips a little is still a photo), and
+ * goes a moment after it is let go.
  */
 internal fun CameraActivity.lutDialTouch() = object : View.OnTouchListener {
     var downX = 0f
@@ -381,8 +391,11 @@ internal fun CameraActivity.lutDialTouch() = object : View.OnTouchListener {
     var turned = 0.0 // degrees, clockwise positive
     var start = 0f
     var lastStep = 0
+    var armed = false
     override fun onTouch(v: View, e: android.view.MotionEvent): Boolean {
-        if (!lutDialOn && !lutDialDragging) return false
+        val down = e.actionMasked == android.view.MotionEvent.ACTION_DOWN
+        if (down) armed = lutDialOn || currentLut().first != 0
+        if (!armed) return false
         val slop = android.view.ViewConfiguration.get(v.context).scaledTouchSlop
         fun angle(): Double? {
             val rx = e.rawX - cx
@@ -413,8 +426,13 @@ internal fun CameraActivity.lutDialTouch() = object : View.OnTouchListener {
                 }
                 lastAngle = a
                 val moved = Math.hypot((e.rawX - downX).toDouble(), (e.rawY - downY).toDouble())
-                if (!lutDialDragging && (Math.abs(turned) > 6 || moved > slop * 2)) {
+                if (!lutDialDragging && (if (lutDialOn) Math.abs(turned) > 6 || moved > slop * 2 else Math.abs(turned) > 30 && moved > slop * 2)) {
                     lutDialDragging = true
+                    if (!lutDialOn) {
+                        turned = 0.0 // from where the ring came in: the strength does not jump
+                        main.removeCallbacks(lutDialAway)
+                        revealLutDial(true)
+                    }
                     v.parent?.requestDisallowInterceptTouchEvent(true)
                     animateDialActive(1f)
                 }
@@ -440,9 +458,12 @@ internal fun CameraActivity.lutDialTouch() = object : View.OnTouchListener {
                 if (lutDialDragging) {
                     lutDialDragging = false
                     animateDialActive(0f)
+                    if (!lutDialOn) main.postDelayed(lutDialAway, 900)
                     status.text = "LUT 强度 ${(store[Settings.LUT_STRENGTH] * 100).roundToInt()}%"
                     coach?.event("lut_strength")
-                } else if (e.actionMasked == android.view.MotionEvent.ACTION_UP) v.performClick()
+                } else if (e.actionMasked == android.view.MotionEvent.ACTION_UP &&
+                    // with the list closed, sliding off the button takes the press back, as ever
+                    (lutDialOn || abs(e.rawX - cx) < v.width / 2f + slop && abs(e.rawY - cy) < v.height / 2f + slop)) v.performClick()
             }
         }
         return true

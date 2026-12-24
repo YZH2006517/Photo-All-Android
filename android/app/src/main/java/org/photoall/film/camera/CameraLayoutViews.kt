@@ -243,7 +243,7 @@ internal fun CameraActivity.shotFilmLabel(recipe: Map<String, Float>): String {
     }
     if (labId != 0) {
         org.photoall.film.settings.FilmLab[labId]?.let { f ->
-            return if (f.name.contains(f.iso.toString())) f.name else "${f.name} ${f.iso}"
+            return f.label
         }
     }
     return FilmEngine.filmStocks[recipe.getValue("film").toInt().coerceIn(0, FilmEngine.filmStocks.lastIndex)]
