@@ -410,7 +410,7 @@ class EditActivity : Activity() {
             onTick = { stop -> haptics.play(if (stop) Haptics.Event.SEGMENT else Haptics.Event.TICK) }
         }
         val lib = org.photoall.film.settings.LutLibrary
-        val all = (1 until lib.count).toList()
+        val all = lib.listed(this, look.lut)
         val favourites = all.filter { lib.isFavourite(this, it) }
         presetList = org.photoall.film.settings.Presets.list(this).filter { pr ->
             pr.parts.any { it == org.photoall.film.settings.Presets.Part.FILM || it == org.photoall.film.settings.Presets.Part.PAPER ||
@@ -462,7 +462,7 @@ class EditActivity : Activity() {
             t.requestLayout()
         }
         val list = listOf(0) + if (g == PRESETS) presetList.indices.map { -1 - it }
-            else (1 until lib.count).filter { if (g == lib.FAVOURITES) lib.isFavourite(this, it) else lib.group(it) == g }
+            else lib.listed(this, look.lut).filter { if (g == lib.FAVOURITES) lib.isFavourite(this, it) else lib.group(it) == g }
         filterRow.removeAllViews(); filterKeys.clear()
         for (idx in list) {
             val key = LinearLayout(this).apply {

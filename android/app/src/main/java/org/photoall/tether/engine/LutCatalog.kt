@@ -14,7 +14,9 @@ import java.util.UUID
  */
 object LutCatalog {
     class Lut(val id: String, val label: String, val group: String, val user: Boolean = false,
-              val format: String = "", val sourceSize: Int = 0, val added: Long = 0L)
+              val format: String = "", val sourceSize: Int = 0, val added: Long = 0L,
+              /** Out of the lists, still found by the photos that use it. */
+              val hidden: Boolean = false)
 
     /** The group an import goes to unless told otherwise. */
     const val MY_GROUP = "我的 LUT"
@@ -45,7 +47,7 @@ object LutCatalog {
             val array = json.getJSONArray("luts")
             bundled = List(array.length()) { i ->
                 val o = array.getJSONObject(i)
-                Lut(o.getString("id"), o.getString("label"), o.getString("group"))
+                Lut(o.getString("id"), o.getString("label"), o.getString("group"), hidden = o.optBoolean("hidden"))
             }
         }
         all = users(context) + filmUserLuts(context) + bundled
@@ -70,6 +72,9 @@ object LutCatalog {
         }
         out
     }.getOrDefault(emptyList())
+
+    /** What the lists offer. */
+    val listed: List<Lut> get() = all.filter { !it.hidden }
 
     /** The groups in order: the user's own first, then the bundled ones. */
     fun groups(): List<String> = all.map { it.group }.distinct()

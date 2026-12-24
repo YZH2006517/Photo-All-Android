@@ -381,7 +381,7 @@ internal fun CameraActivity.showLutSheet() {
     val sheet = Sheet(this, "LUT（在胶片之后）", list, header = head, fixedHeight = 0.78f, ownScroll = true)
     lutSheet = sheet
     // the user's own first among the families, then the camera looks, then the films
-    val groups = (1 until LutLibrary.count).map { LutLibrary.group(it) }.filter { it.isNotEmpty() }.distinct()
+    val groups = LutLibrary.listed(this).map { LutLibrary.group(it) }.filter { it.isNotEmpty() }.distinct()
         .sortedBy { if (it == LutLibrary.USER_GROUP) 0 else 1 }
     var group: String? = null
     var query = ""
@@ -520,7 +520,7 @@ internal fun CameraActivity.showLutSheet() {
     fun fill(top: Boolean = false) {
         current = if (store.flag(Settings.LUT_ON)) chosenLut() else 0
         kept = (1 until LutLibrary.count).filter { LutLibrary.isFavourite(this, it) }.toSet()
-        shown = (0 until LutLibrary.count).filter { i ->
+        shown = (listOf(0) + LutLibrary.listed(this, current)).filter { i ->
             val g = LutLibrary.group(i)
             val inGroup = when (group) {
                 LutLibrary.FAVOURITES -> i in kept
@@ -543,7 +543,7 @@ internal fun CameraActivity.showLutSheet() {
                 LinearLayout.LayoutParams(-2, dp(34)).apply { marginEnd = dp(8) })
     }
     head.addView(android.widget.EditText(this).apply {
-        hint = "搜索 ${LutLibrary.count - 1} 款 LUT"
+        hint = "搜索 ${LutLibrary.listed(this@showLutSheet).size} 款 LUT"
         textSize = 15f
         isSingleLine = true
         setTextColor(Style.TEXT)

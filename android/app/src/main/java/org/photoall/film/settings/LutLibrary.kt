@@ -19,7 +19,12 @@ import java.io.File
  * i is luts[i - 1]. Every table is 33^3 RGB8, red fastest, sRGB in and out.
  */
 object LutLibrary {
-    class Lut(val id: String, val label: String, val group: String, val user: Boolean = false)
+    /**
+     * [hidden]: out of the lists, still there for the presets and photos that name it (the print
+     * films' gamut-mapping variants, alike to the eye). [was]: the name it had before.
+     */
+    class Lut(val id: String, val label: String, val group: String, val user: Boolean = false,
+              val hidden: Boolean = false, val was: String? = null)
 
     const val USER_GROUP = "我的"
 
@@ -44,7 +49,7 @@ object LutLibrary {
         val array = json.getJSONArray("luts")
         builtin = List(array.length()) { i ->
             val o = array.getJSONObject(i)
-            Lut(o.getString("id"), o.getString("label"), o.getString("group"))
+            Lut(o.getString("id"), o.getString("label"), o.getString("group"), hidden = o.optBoolean("hidden"), was = o.optString("was").ifEmpty { null })
         }
         mine = readMine(context)
         migrate(context)
@@ -79,6 +84,18 @@ object LutLibrary {
     }
 
     val count: Int get() = luts.size + 1
+
+    /**
+     * The indexes offered in the lists, in order (0, no LUT, not among them): all but the hidden
+     * ones; of those, one the user keeps in 收藏 or has on now ([chosen]) stays.
+     */
+    fun listed(context: Context, chosen: Int = 0): List<Int> {
+        val kept = favouritePrefs(context).getStringSet("ids", emptySet())!!
+        return luts.indices.filter { i -> val l = luts[i]; !l.hidden || i + 1 == chosen || l.id in kept }.map { it + 1 }
+    }
+
+    /** Every name a LUT has or had (a photo's saved recipe says the one of its day). */
+    fun knownNames(): Set<String> = luts.flatMap { listOfNotNull(it.label, it.was) }.toSet()
 
     /** Display name for a selection index (0 = none). */
     fun name(index: Int): String = luts.getOrNull(index - 1)?.label ?: "无 LUT"

@@ -100,6 +100,8 @@ class ImportActivity : ComponentActivity() {
     private lateinit var thumbs: LinearLayout
     private lateinit var thumbScroll: HorizontalScrollView
     private lateinit var picker: LookPicker
+    /** The LUT each place of the strip stands for (0 first: none). */
+    private var lutStrip: List<Int> = listOf(0)
     private lateinit var groupTabs: LinearLayout
     private lateinit var groupScroll: HorizontalScrollView
     private lateinit var pages: Segmented
@@ -950,6 +952,7 @@ class ImportActivity : ComponentActivity() {
     private fun fillPicker(animate: Boolean) {
         val stocks = FilmEngine.filmStocks
         if (page == PRESET) loadPresets()
+        if (page == LUTS) lutStrip = listOf(0) + LutLibrary.listed(this, lut)
         val (items, selected) = when (page) {
             PRESET -> (listOf(LookPicker.Item("跟随相机") { c -> CanisterView(c).apply { stock = FilmLab.stockName(store) ?: stocks.getOrNull(store["film"].toInt())?.takeIf { store.flag(Settings.FILM_ON) } } }) +
                 presets.map { p -> LookPicker.Item(p.name) { c -> presetIcon(c, p) } }) to
@@ -962,15 +965,15 @@ class ImportActivity : ComponentActivity() {
             PAPER -> (listOf(LookPicker.Item("直接扫描") { c -> Swatch(c).apply { show(Swatch.Kind.SCAN) } }) + FilmEngine.papers.map { p ->
                 LookPicker.Item(LookFamilies.paperName(p)) { c -> Swatch(c).apply { show(Swatch.Kind.PAPER, p) } }
             }) to (if (printOn) paper + 1 else 0)
-            else -> (0 until LutLibrary.count).map { i ->
+            else -> lutStrip.map { i ->
                 LookPicker.Item(LutLibrary.name(i)) { c -> Swatch(c).apply { show(if (i == 0) Swatch.Kind.NONE else Swatch.Kind.LUT, LutLibrary.name(i)) } }
-            } to lut
+            } to lutStrip.indexOf(lut).coerceAtLeast(0)
         }
         groupOf = when (page) {
             PRESET -> { _ -> null }
             FILM -> { i -> if (i > stocks.size) LEGENDARY else stocks.getOrNull(i - 1)?.let { LookFamilies.film(it) } }
             PAPER -> { i -> FilmEngine.papers.getOrNull(i - 1)?.let { LookFamilies.paper(it) } }
-            else -> { i -> if (i == 0) null else LutLibrary.group(i).ifEmpty { null } }
+            else -> { i -> LutLibrary.group(lutStrip.getOrElse(i) { 0 }).ifEmpty { null } }
         }
         val firsts = LinkedHashMap<String, Int>()
         for (i in items.indices) groupOf(i)?.let { g -> if (g !in firsts) firsts[g] = i }
@@ -1059,7 +1062,7 @@ class ImportActivity : ComponentActivity() {
             }
             FILM -> pickFilm(index)
             PAPER -> if (index == 0) printOn = false else { printOn = true; paper = index - 1 }
-            else -> { lut = index; lutOn = index != 0; if (lutOn) lutKept = index }
+            else -> { lut = lutStrip.getOrElse(index) { 0 }; lutOn = lut != 0; if (lutOn) lutKept = lut }
         }
         slideScanned()
         syncPanel()
@@ -1272,6 +1275,7 @@ class ImportActivity : ComponentActivity() {
         private const val PRESET = 0
         private const val FILM = 1
         private const val PAPER = 2
+        private const val LUTS = 3
         private const val ADJUST = 4
         private const val LEGENDARY = "传奇"
         /** dp: the look strip (marker, cans, families), and 调整 within the same. */

@@ -201,9 +201,10 @@ internal fun CameraActivity.coachSteps(): List<org.photoall.film.ui.Coach.Step> 
         ),
         step(
             "曝光与变焦尺",
-            "拨动调曝光，长按「曝光」切手动；按住焦距滑出变焦尺。",
+            "点「曝光」收放刻度，拨动调整，长按切手动；按住焦距滑出变焦尺。",
             target = { dialRow.takeIf { it.isShown } ?: evButton }, waitFor = "ev",
             gesture = org.photoall.film.ui.Coach.Gesture.DRAG, dwell = 750,
+            onEnter = { evOpen = true; updateLabels() }, onLeave = { evOpen = false; updateLabels() },
         ),
         step(
             "工具与预设",

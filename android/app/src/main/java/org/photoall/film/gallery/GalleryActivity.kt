@@ -954,7 +954,7 @@ class GalleryActivity : Activity() {
                 }
             }
             // keyed by size too: a photo still being written gets a new key once it is complete
-            val key = "${photo.uri}#${photo.bytes}"
+            val key = Photos.key(photo)
             (image.tag as? String)?.let { shown.remove(it) }
             shown.add(key)
             image.tag = key
@@ -1320,7 +1320,7 @@ class GalleryActivity : Activity() {
                     lastAllSnapshot = list
                     lastFilmsSnapshot = films
                     for (photo in list.take(12)) {
-                        val key = "${photo.uri}#${photo.bytes}"
+                        val key = Photos.key(photo)
                         if (sharedThumbCache.get(key) == null) {
                             Photos.thumbnail(app, photo)?.let { sharedThumbCache.put(key, it) }
                         }

@@ -113,10 +113,10 @@ class ViewerActivity : Activity() {
         tetherStartId = intent.getLongExtra(TETHER_ID, 0L)
         if (tetherKind != null) org.photoall.tether.TetherRuntime.ensureInit(this)
         image = ZoomImageView(this).apply {
-            onSwipe = { step -> show(index + step) }
+            onSwipe = { step -> if (turning == null) show(index + step) }
             onSwipeVertical = { step -> setPanel(panelLevel + step) }
-            onDrag = { dx -> dragPage(dx) }
-            onDragEnd = { dx, vx -> releasePage(dx, vx) }
+            onDrag = { dx -> if (turning == null) dragPage(dx) }
+            onDragEnd = { dx, vx -> if (turning == null) releasePage(dx, vx) }
             onDisplayChanged = { if (frostReady && frost.visibility == View.VISIBLE) frost.invalidate() }
             onTap = { setFullView(!immersive) }
         }
@@ -348,7 +348,8 @@ class ViewerActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (paused) { paused = false; reload() } // a bordered copy may have joined the album
+        // a bordered copy may have joined the album (not while a photo turns: it is read again then)
+        if (paused) { paused = false; if (turning == null) reload() }
     }
 
     override fun onDestroy() {
@@ -386,32 +387,88 @@ class ViewerActivity : Activity() {
             reload()
             return
         }
-        val turning = pendingTurn
-        pendingTurn = null
-        if (turning != null && resultCode == RESULT_OK) { rotate(turning); return }
-        if (turning != null) image.animate().rotation(0f).setDuration(200).start()
+        val photo = turning
+        if (photo != null && asked > 0) {
+            if (resultCode == RESULT_OK) { owed = asked; asked = 0; writeTurn(photo) } else turnBack()
+            return
+        }
         reload()
     }
 
-    private var pendingTurn: Photos.Photo? = null
+    // ---- turning the photo ---------------------------------------------------------------------
 
-    /** A quarter turn clockwise: the picture turns on screen, the turn is written into the photo, it is shown again upright. */
-    private fun rotate(asked: Photos.Photo? = null) {
-        val photo = asked ?: current() ?: return
-        if (asked == null) image.animate().rotationBy(90f).setDuration(240)
+    /** The photo being turned, from the first tap until it is shown again from its file; none otherwise. */
+    private var turning: Photos.Photo? = null
+    private var turned = 0      // quarter turns shown on screen since then
+    private var owed = 0        // those not yet written into the photo
+    private var asked = 0       // those waiting for the system's permission
+    private var writing = false
+
+    /**
+     * A quarter turn clockwise: the picture turns on screen at once, fitted to it all the way, and
+     * the turn is written behind it. More taps meanwhile turn it on; they are written together.
+     * The picture stays as it lies until the photo, read again from its file, takes its place.
+     */
+    private fun rotate() {
+        val photo = turning ?: current() ?: return
+        if (asked > 0) return
+        val d = image.drawable ?: return
+        if (turning == null) {
+            image.animate().cancel()
+            image.alpha = 1f; image.translationX = 0f
+            image.reset()
+            turning = photo
+        }
+        turned++; owed++
+        val w = d.intrinsicWidth.toFloat(); val h = d.intrinsicHeight.toFloat()
+        val upright = minOf(image.width / w, image.height / h)
+        val sideways = minOf(image.width / h, image.height / w)
+        val fit = if (turned % 2 == 1) sideways / upright else 1f
+        image.animate().rotation(90f * turned).scaleX(fit).scaleY(fit).setDuration(240)
             .setInterpolator(android.view.animation.PathInterpolator(0.3f, 0f, 0.1f, 1f)).start()
-        loader.later {
-            val ask = runCatching { Photos.rotate(this, photo) }
+        if (!writing) writeTurn(photo)
+    }
+
+    private fun writeTurn(photo: Photos.Photo) {
+        val n = owed
+        owed = 0
+        writing = true
+        val app = applicationContext
+        // not on this screen's own thread: closing the screen must not cut a write short
+        turner.execute {
+            val result = runCatching { Photos.rotate(app, photo, n) }
             runOnUiThread {
-                ask.onSuccess { request ->
-                    if (request != null) { pendingTurn = photo; ask(request) }
-                    else image.postDelayed({ image.rotation = 0f; show(index, keepImage = false) }, 250)
+                writing = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                result.onSuccess { request ->
+                    previews.remove(photo.uri)
+                    when {
+                        request != null -> { asked = n + owed; owed = 0; ask(request) }
+                        owed > 0 -> writeTurn(photo)
+                        else -> show(index, keepImage = false)
+                    }
                 }.onFailure {
-                    image.animate().rotation(0f).setDuration(200).start()
                     android.widget.Toast.makeText(this, "这张照片不能旋转：${it.message}", android.widget.Toast.LENGTH_SHORT).show()
+                    owed = 0
+                    turnBack()
                 }
             }
         }
+    }
+
+    /** Not turned after all: the picture goes back to how its file has it. */
+    private fun turnBack() {
+        asked = 0
+        image.animate().rotation(0f).scaleX(1f).scaleY(1f).setDuration(200).withEndAction { show(index, keepImage = false) }.start()
+    }
+
+    /** The photo as its file has it now is about to take the turned picture's place. */
+    private fun endTurn() {
+        if (turning == null) return
+        image.animate().cancel()
+        image.rotation = 0f; image.scaleX = 1f; image.scaleY = 1f
+        turning = null
+        turned = 0
     }
 
     private fun reload() {
@@ -522,7 +579,10 @@ class ViewerActivity : Activity() {
             val info = ShotInfo.read(this, photo.uri)
             val log = ShotLog.load(this, photo.name)
             runOnUiThread {
-                if (ticket == request) {
+                if (ticket == request && !writing && owed == 0) {
+                    // a turned picture lies exactly where the new one goes: no fade
+                    if (turning != null) arrived = true
+                    endTurn()
                     image.setImageBitmap(bitmap as Bitmap?)
                     Edr.fitWindow(window, bitmap as Bitmap?)
                     // arriving by a page turn, the preview is already in place: no fade
@@ -1103,6 +1163,9 @@ class ViewerActivity : Activity() {
     }
 
     companion object {
+        /** Writes turned photos, one after another, whether or not the screen is still there. */
+        private val turner = Executors.newSingleThreadExecutor()
+
         // The record panel sits on a dark scrim over the photo in every theme: light text.
         private const val PANEL_TEXT = 0xfff3efe7.toInt()
         private const val PANEL_TEXT_2 = 0xffb4ada3.toInt()

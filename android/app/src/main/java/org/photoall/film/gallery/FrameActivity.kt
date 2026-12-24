@@ -115,6 +115,9 @@ class FrameActivity : Activity() {
         super.onCreate(savedInstanceState)
         store = SettingsStore(this)
         design = if (blank) FrameDesign.blank() else FrameDesign.load(this)
+        // opened from the web editor on one theme: that theme, with the words and cartridge kept
+        intent.getStringExtra(THEME)?.let { name -> Border.entries.firstOrNull { it.theme != null && it.name == name } }
+            ?.let { design.theme(it) }
         window.statusBarColor = canvasColor
         window.navigationBarColor = canvasColor
 
@@ -848,13 +851,16 @@ class FrameActivity : Activity() {
                 full.recycle()
                 Photos.saveJpeg(this, framed, name.removeSuffix(".jpg").removeSuffix(".png") + "_frame.jpg", store[Settings.JPEG_QUALITY].roundToInt(),
                     listOf(description, "边框 ${snapshot.border.label}").filter { it.isNotEmpty() }.joinToString(" · "),
-                    ShotInfo.read(this, uri), private = private)
-                framed.recycle()
+                    ShotInfo.read(this, uri), private = private, folder = intent.getStringExtra(FOLDER) ?: Photos.FOLDER)
+                    .also { framed.recycle() }
             }
             runOnUiThread {
                 saving?.let { v -> (v.parent as? ViewGroup)?.removeView(v) }
                 saving = null
-                result.onSuccess { Toast.makeText(this, "已存储带边框的照片", Toast.LENGTH_SHORT).show(); finish() }
+                result.onSuccess { saved ->
+                    setResult(RESULT_OK, Intent().setData(saved).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                    Toast.makeText(this, "已存储带边框的照片", Toast.LENGTH_SHORT).show(); finish()
+                }
                     .onFailure { Toast.makeText(this, "存储失败：${it.message}", Toast.LENGTH_LONG).show() }
             }
         }
@@ -1463,6 +1469,9 @@ class FrameActivity : Activity() {
         const val TAKEN = "taken"
         const val PRIVATE = "private"
         const val DESCRIPTION = "description"
+        /** A theme's sheet to begin with (a [FrameDesign.Border] name), and the album folder to save in. */
+        const val THEME = "theme"
+        const val FOLDER = "folder"
         /** Opened after an import: no border, no layout to begin with (and on 还原); nothing kept. */
         const val BLANK = "blank"
         /** The import's other pictures, each opened in turn when this page closes. */

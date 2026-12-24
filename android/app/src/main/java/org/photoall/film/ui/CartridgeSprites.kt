@@ -231,6 +231,14 @@ object CartridgeSprites {
         enqueue(k, name, px, ys, ls, urgent)
     }
 
+    /** [name]'s label as the model's page takes it (colours as CSS). */
+    fun label(name: String): String {
+        val look = FilmLabel.of(name)
+        fun css(c: Int) = String.format("#%06x", c and 0xffffff)
+        return JSONObject().put("name", FilmLabel.pretty(name)).put("maker", look.maker.uppercase()).put("title", look.title.uppercase())
+            .put("iso", look.iso).put("base", css(look.base)).put("band", css(look.band)).put("ink", css(look.ink)).toString()
+    }
+
     private fun enqueue(k: String, name: String, px: Int, ys: Int, ls: Int, urgent: Boolean = false) {
         val look = FilmLabel.of(name)
         fun hex(c: Int) = String.format("%06x", c and 0xffffff)

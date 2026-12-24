@@ -866,7 +866,7 @@ object Frames {
         val parts = description.split(" · ").map { it.trim() }
         if (parts.isEmpty() || parts[0].isEmpty()) return null
         org.photoall.film.settings.LutLibrary.load(context)
-        val luts = (1 until org.photoall.film.settings.LutLibrary.count).map { org.photoall.film.settings.LutLibrary.name(it) }.toSet()
+        val luts = org.photoall.film.settings.LutLibrary.knownNames()
         val out = mutableListOf<String>()
         out += if (parts[0].startsWith("无胶片")) "直出" else org.photoall.film.ui.CanisterView.displayName(parts[0])
         parts.getOrNull(1)?.let { out += if (it == "直接扫描") it else org.photoall.film.ui.CanisterView.displayName(it) }

@@ -38,6 +38,13 @@ object Photos {
      */
     private val filmNameRegex = Regex("""^FILM_\d{8}_\d{6}(?:_\d{3})?_(.+)\.(?:jpg|png)$""")
 
+    /** What was written about [uri] when it was saved ("" for a photo from elsewhere). */
+    fun descriptionOf(context: Context, uri: Uri, name: String): String =
+        recipes(context).getString(name, null) ?: runCatching {
+            context.contentResolver.query(uri, arrayOf(MediaStore.Images.Media.DESCRIPTION), null, null, null)
+                ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        }.getOrNull() ?: ""
+
     fun filmOf(photo: Photo): String {
         val first = photo.description.substringBefore(" · ").trim()
         if (first.isNotEmpty()) return if (first.startsWith("无胶片")) "直出" else first
@@ -147,8 +154,8 @@ object Photos {
         context.getSharedPreferences("private_favorites", Context.MODE_PRIVATE)
 
     fun saveJpeg(context: Context, bitmap: Bitmap, name: String, quality: Int, description: String = "",
-                 shot: ShotInfo? = null, private: Boolean = false): Uri {
-        return saveEncoded(context, bitmap, Bitmap.CompressFormat.JPEG, name, quality, description, shot, private)
+                 shot: ShotInfo? = null, private: Boolean = false, folder: String = FOLDER): Uri {
+        return saveEncoded(context, bitmap, Bitmap.CompressFormat.JPEG, name, quality, description, shot, private, folder)
     }
 
     /** A PNG into the album (lossless, 8 bits; its colour space in the file). */
@@ -180,7 +187,7 @@ object Photos {
     }
 
     private fun saveEncoded(context: Context, bitmap: Bitmap, format: Bitmap.CompressFormat, name: String, quality: Int,
-                            description: String, shot: ShotInfo?, private: Boolean): Uri {
+                            description: String, shot: ShotInfo?, private: Boolean, folder: String = FOLDER): Uri {
         // Encode, add the shooting data (EXIF) in a cache file, then copy in one write: a
         // file changed after insertion is rescanned, which clears the description.
         val temp = File.createTempFile("save", if (format == Bitmap.CompressFormat.PNG) ".png" else ".jpg", context.cacheDir)
@@ -201,7 +208,7 @@ object Photos {
                 invalidateListCache()
                 return uriOf(context, target)
             }
-            val uri = insert(context, name, if (format == Bitmap.CompressFormat.PNG) "image/png" else "image/jpeg", FOLDER, description)
+            val uri = insert(context, name, if (format == Bitmap.CompressFormat.PNG) "image/png" else "image/jpeg", folder, description)
             try {
                 context.contentResolver.openOutputStream(uri).use { out ->
                     checkNotNull(out) { "保存失败" }
@@ -293,30 +300,74 @@ object Photos {
         }
     }
 
+    /** How often each photo was turned since the app started: its old thumbnails are out of date. */
+    private val turns = java.util.concurrent.ConcurrentHashMap<Uri, Int>()
+
+    /** What a picture made from [photo] is kept under: another one once it is complete, or turned. */
+    fun key(photo: Photo) = "${photo.uri}#${photo.bytes}#${turns[photo.uri] ?: 0}"
+
     /**
-     * A quarter turn clockwise, written into the photo's EXIF orientation (so every viewer
-     * shows it turned; the pixels are untouched). A photo of the app's own is written at once;
-     * one the app did not take asks the system first: the PendingIntent to show.
+     * [quarters] quarter turns clockwise, written into the photo. A JPEG or WebP gets its EXIF
+     * orientation (every viewer shows it turned; the pixels are untouched), a PNG its pixels turned
+     * (nothing lost), since the tag means nothing there. A photo of the app's own is written at
+     * once; one the app did not take asks the system first: the PendingIntent to show.
      */
-    fun rotate(context: Context, photo: Photo): PendingIntent? {
+    fun rotate(context: Context, photo: Photo, quarters: Int = 1): PendingIntent? {
+        val n = ((quarters % 4) + 4) % 4
+        if (n == 0) return null
         fun next(o: Int) = when (o) {
-            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> android.media.ExifInterface.ORIENTATION_ROTATE_180
-            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> android.media.ExifInterface.ORIENTATION_ROTATE_270
-            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> android.media.ExifInterface.ORIENTATION_NORMAL
-            else -> android.media.ExifInterface.ORIENTATION_ROTATE_90
+            6 -> 3; 3 -> 8; 8 -> 1
+            2 -> 7; 7 -> 4; 4 -> 5; 5 -> 2 // mirrored ones
+            else -> 6
         }
         fun turn(exif: android.media.ExifInterface) {
-            val o = exif.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, android.media.ExifInterface.ORIENTATION_NORMAL)
-            exif.setAttribute(android.media.ExifInterface.TAG_ORIENTATION, next(o).toString())
+            var o = exif.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, android.media.ExifInterface.ORIENTATION_NORMAL)
+            repeat(n) { o = next(o) }
+            exif.setAttribute(android.media.ExifInterface.TAG_ORIENTATION, o.toString())
             exif.saveAttributes()
         }
-        photo.file?.let { turn(android.media.ExifInterface(it.path)); return null }
-        return try {
-            context.contentResolver.openFileDescriptor(photo.uri, "rw")!!.use { turn(android.media.ExifInterface(it.fileDescriptor)) }
-            null
-        } catch (e: SecurityException) {
-            MediaStore.createWriteRequest(context.contentResolver, listOf(photo.uri))
+        fun head(open: () -> java.io.InputStream?) = ByteArray(8).also { b -> open()?.use { java.io.DataInputStream(it).readFully(b) } }
+        /** The PNG turned, complete in the cache, before the photo itself is touched. */
+        fun turnedPng(open: () -> java.io.InputStream?): File {
+            val done = File.createTempFile("turned", ".png", context.cacheDir)
+            try {
+                checkNotNull(open()) { "读不到照片" }.use { PngTurn.turn(it, done, n, context.cacheDir) }
+                // an earlier version left only the tag: the pixels are right now, whatever it says
+                val exif = android.media.ExifInterface(done.path)
+                if (exif.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1) > 1) {
+                    exif.setAttribute(android.media.ExifInterface.TAG_ORIENTATION, "1")
+                    exif.saveAttributes()
+                }
+                return done
+            } catch (e: Throwable) { done.delete(); throw e }
         }
+        val own = photo.file
+        if (own != null) {
+            val taken = own.lastModified() // the album sorts its own photos by it
+            if (PngTurn.isPng(head { own.inputStream() })) {
+                val done = turnedPng { own.inputStream() }
+                try { done.copyTo(own, overwrite = true) } finally { done.delete() }
+            } else turn(android.media.ExifInterface(own.path))
+            own.setLastModified(taken)
+        } else try {
+            val resolver = context.contentResolver
+            resolver.openFileDescriptor(photo.uri, "rw")!!.use { fd ->
+                if (PngTurn.isPng(head { resolver.openInputStream(photo.uri) })) {
+                    val done = turnedPng { resolver.openInputStream(photo.uri) }
+                    try {
+                        java.io.FileOutputStream(fd.fileDescriptor).let { out ->
+                            done.inputStream().use { it.copyTo(out, 1 shl 20) }
+                            out.channel.truncate(done.length())
+                        }
+                    } finally { done.delete() }
+                } else turn(android.media.ExifInterface(fd.fileDescriptor))
+            }
+        } catch (e: SecurityException) {
+            return MediaStore.createWriteRequest(context.contentResolver, listOf(photo.uri))
+        }
+        turns.merge(photo.uri, 1, Int::plus)
+        invalidateListCache()
+        return null
     }
 
     /**

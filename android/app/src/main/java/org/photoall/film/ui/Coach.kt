@@ -303,7 +303,11 @@ class Coach(
         getLocationInWindow(me)
         val x = (at[0] - me[0]).toFloat()
         val y = (at[1] - me[1]).toFloat()
-        out.set(x - pad, y - pad, x + v.width * v.scaleX + pad, y + v.height * v.scaleY + pad)
+        // as drawn: what holds it may be enlarged too (the camera's lower part)
+        var sx = v.scaleX; var sy = v.scaleY
+        var p = v.parent
+        while (p is View) { sx *= p.scaleX; sy *= p.scaleY; p = p.parent }
+        out.set(x - pad, y - pad, x + v.width * sx + pad, y + v.height * sy + pad)
         return true
     }
 

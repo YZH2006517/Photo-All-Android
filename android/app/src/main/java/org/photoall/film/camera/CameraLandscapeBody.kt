@@ -175,7 +175,8 @@ internal fun CameraActivity.showLatestLarge() {
     val root = window.decorView as? android.view.ViewGroup ?: return
     val start = IntArray(2)
     thumbnail.getLocationInWindow(start)
-    val from = android.graphics.RectF(start[0].toFloat(), start[1].toFloat(), start[0] + thumbnail.width.toFloat(), start[1] + thumbnail.height.toFloat())
+    val size = (thumbnail.parent as? View)?.scaleX ?: 1f // larger while the exposure bar is folded away
+    val from = android.graphics.RectF(start[0].toFloat(), start[1].toFloat(), start[0] + thumbnail.width * size, start[1] + thumbnail.height * size)
     val shade = View(this).apply { setBackgroundColor(Color.BLACK); alpha = 0f }
     val pic = ImageView(this).apply {
         scaleType = ImageView.ScaleType.FIT_CENTER

@@ -1214,7 +1214,7 @@ class LightTable(context: Context) : View(context) {
     // ===== real pixels under the loupe =======================================================
 
     /** A part of one photo decoded at (near) full size: where it sits in the photo, 0..1. */
-    class Region(val uri: android.net.Uri, val u0: Float, val v0: Float, val u1: Float, val v1: Float,
+    class Region(val key: String, val u0: Float, val v0: Float, val u1: Float, val v1: Float,
                  val sample: Int, val bitmap: Bitmap)
 
     /**
@@ -1226,12 +1226,12 @@ class LightTable(context: Context) : View(context) {
         @Volatile private var region: Region? = null
         @Volatile private var wanted: Request? = null
         private var busy = false
-        private var decoderUri: android.net.Uri? = null
+        private var decoderKey: String? = null
         private var decoder: android.graphics.BitmapRegionDecoder? = null
 
         private class Request(val frame: Frame, val u0: Float, val v0: Float, val u1: Float, val v1: Float, val sample: Int, val view: View)
 
-        fun ready(f: Frame): Region? = region?.takeIf { it.uri == f.photo.uri }
+        fun ready(f: Frame): Region? = region?.takeIf { it.key == Photos.key(f.photo) }
 
         /** Called as the loupe draws: the screen point it shows, how far round it reaches, its power. */
         fun want(view: LightTable, f: Frame?, sx: Float, sy: Float, reach: Float, mag: Float) {
@@ -1246,7 +1246,7 @@ class LightTable(context: Context) : View(context) {
             val nv0 = (sy - reach - image.top) / image.height()
             val nv1 = (sy + reach - image.top) / image.height()
             val have = region
-            if (have != null && have.uri == f.photo.uri && have.sample == sample &&
+            if (have != null && have.key == Photos.key(f.photo) && have.sample == sample &&
                 have.u0 <= max(0f, nu0) && have.u1 >= min(1f, nu1) && have.v0 <= max(0f, nv0) && have.v1 >= min(1f, nv1)) return
             // ask for twice the reach, so small moves need nothing new
             val pu = (nu1 - nu0) / 2; val pv = (nv1 - nv0) / 2
@@ -1272,13 +1272,13 @@ class LightTable(context: Context) : View(context) {
 
         private fun decode(req: Request): Region? {
             val uri = req.frame.photo.uri
-            if (decoderUri != uri) {
+            if (decoderKey != Photos.key(req.frame.photo)) {
                 decoder?.recycle()
                 decoder = context.contentResolver.openInputStream(uri)?.use {
                     if (android.os.Build.VERSION.SDK_INT >= 31) android.graphics.BitmapRegionDecoder.newInstance(it)
                     else @Suppress("DEPRECATION") android.graphics.BitmapRegionDecoder.newInstance(it, false)
                 }
-                decoderUri = uri
+                decoderKey = Photos.key(req.frame.photo)
             }
             val dec = decoder ?: return null
             val rw = dec.width; val rh = dec.height
@@ -1304,7 +1304,7 @@ class LightTable(context: Context) : View(context) {
                 8 -> floatArrayOf(v0, 1 - u1, v1, 1 - u0)
                 else -> floatArrayOf(u0, v0, u1, v1)
             }
-            return Region(uri, shown[0], shown[1], shown[2], shown[3], req.sample, bmp)
+            return Region(decoderKey!!, shown[0], shown[1], shown[2], shown[3], req.sample, bmp)
         }
 
         fun close() {

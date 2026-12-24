@@ -794,10 +794,11 @@ internal fun CameraActivity.updateLabels() {
     evLabel.text = if (manual) "手动" else if (evStops == 0.0) "±0.0" else "%+.1f".format(evStops)
     evLabel.setTextColor(if (manual || evStops != 0.0) Style.ACCENT else Style.TEXT)
     evDial.thirds = (evStops * 3).roundToInt()
-    // with the shutter moved up, the bar at the foot is always there
-    val always = shutterHigh() && resources.configuration.orientation != android.content.res.Configuration.ORIENTATION_LANDSCAPE
-    dialRow.visibility = if (!manual && (evOpen || dialPinned || always)) View.VISIBLE else View.GONE
-    manualRow.visibility = if (manual && (evOpen || dialPinned || always)) View.VISIBLE else View.GONE
+    // folded away until 曝光 is tapped, and again after another tap
+    placeKeys(animate = true)
+    showDial()
+    evCaption.text = if (evOpen) "曝光 ▴" else "曝光 ▾"
+    evButton.contentDescription = if (evOpen) "收起曝光条" else "展开曝光条"
     showBody(manual, false)
     if (manual) showManual()
     val flashMode = flashMode()

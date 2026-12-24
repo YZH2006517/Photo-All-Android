@@ -499,7 +499,7 @@ class TetherShootStage(
             setOnClickListener { Haptic.tick(this); applyRecipe(recipe.copy(lut = null, lutOn = false), showBanner = true) }
         }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
 
-        val quickIds = (LutCatalog.recent(activity) + LutCatalog.favourites(activity) + LutCatalog.all.take(12).map { it.id }).distinct().take(12)
+        val quickIds = (LutCatalog.recent(activity) + LutCatalog.favourites(activity) + LutCatalog.listed.take(12).map { it.id }).distinct().take(12)
         quickIds.forEach { id ->
             val on = recipe.lut == id && recipe.lutOn
             val chip = activity.label(LutCatalog.label(id), Ui.CAPTION, if (on) Ui.ON_CTA else Ui.TEXT, bold = true).apply {
