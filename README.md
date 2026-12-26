@@ -5,7 +5,7 @@
 <br>
 <br>
 
-<a href="https://github.com/YZH2006517/Photo-All-Android/releases/download/v0.5.1/PhotoAll-0.5.1.apk"><img src="docs/home/download.svg" width="400" alt="下载 Photo All 0.5.1 安装包"></a>
+<a href="https://github.com/YZH2006517/Photo-All-Android/releases/download/v0.5.2/PhotoAll-0.5.2.apk"><img src="docs/home/download.svg" width="400" alt="下载 Photo All 0.5.2 安装包"></a>
 
 <sub>Android 10 及以上 · arm64 · Vulkan 1.1 · 更新请直接覆盖安装，不要先卸载</sub>
 
