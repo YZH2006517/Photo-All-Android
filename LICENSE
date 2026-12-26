@@ -13,12 +13,12 @@ full text follows. https://creativecommons.org/licenses/by-nc/4.0/
 
 Third-party parts keep their own licences and are not covered by the
 NonCommercial term: vkdt shaders and denoise (BSD 2-Clause); LibRaw in
-engine/libraw (CDDL 1.0, unmodified, source included); the libjxl JPEG XL
+docs/licenses (CDDL 1.0, unmodified, source included); the libjxl JPEG XL
 decoder (BSD-3-Clause, with Highway Apache-2.0/BSD-3, Brotli MIT); spektrafilm
 film data and the clut creative LUTs (CC BY-SA 4.0); Editor Hub LUTs and
 the Poly Haven Camera_01 model (CC0); Marcs Digicam Emulator, DAZZ retro
 LUTs and three.js (MIT); edge fonts (GUST and DejaVu font licences). See
-"第三方代码与数据" in README.md and the licence files next to those parts.
+docs/致谢与许可.md, NOTICE.md and the licence texts in docs/licenses.
 
 Versions released before this licence change (up to 0.2.2, commit 800c692)
 were published under GPL-3.0 and remain available under it.

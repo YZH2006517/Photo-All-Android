@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<paths>
-    <external-files-path name="photos" path="Pictures/PhotoAll/" />
-    <!-- a preset's QR code, made to be shared -->
-    <cache-path name="share" path="share/" />
-    <!-- pictures copied in for the export queue, when their own source lets nothing keep them open -->
-    <files-path name="export" path="export_sources/" />
-</paths>

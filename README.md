@@ -269,7 +269,7 @@
 
 <div align="center">
 
-[功能](docs/功能.md) · [更新记录](docs/更新记录.md) · [历史版本](../../releases) · [反馈](../../issues) · [开发](docs/开发.md) · [致谢与许可](docs/致谢与许可.md)
+[功能](docs/功能.md) · [更新记录](docs/更新记录.md) · [反馈](../../issues) · [致谢与许可](docs/致谢与许可.md)
 
 <sub><a href="LICENSE">CC BY-NC 4.0</a>，未经书面许可不得商用</sub><br>
 <sub>胶片名称中的商标属于各自所有者，只用来说明模拟的是哪种胶片，本项目与其没有关联</sub>

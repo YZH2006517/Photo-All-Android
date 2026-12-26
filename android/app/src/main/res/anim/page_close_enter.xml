@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- 100% opaque full-bleed iOS silky parallax return on Back -->
-<set xmlns:android="http://schemas.android.com/apk/res/android"
-    android:interpolator="@interpolator/page_ios_ease"
-    android:duration="340">
-    <translate
-        android:fromXDelta="-26%p"
-        android:toXDelta="0%p" />
-</set>
